@@ -11,7 +11,8 @@ import { RPCS } from '../../@types/blockchain.js'
 import {
   DEVELOPMENT_CHAIN_ID,
   getOceanArtifactsAdresses,
-  getOceanArtifactsAdressesByChainId
+  getOceanArtifactsAdressesByChainId,
+  getEscrowAddressForChain
 } from '../../utils/address.js'
 import { ENVIRONMENT_VARIABLES, EVENTS, JobType } from '../../utils/constants.js'
 import {
@@ -34,8 +35,9 @@ import { homedir } from 'os'
 //
 // The providers are DEPLOYED BY THE TEST (they have no constructor args and need no linking), so the
 // test signer owns them and can set mode / limits / funding deterministically — Barge's default
-// deploy does not ship these providers. The Escrow + Ocean token come from the local Barge address
-// file; the whole suite skips when those are not deployed.
+// deploy does not ship these providers. The escrow (EnterpriseEscrow on enterprise nodes, else
+// Escrow) + Ocean token come from the local Barge address file; the whole suite skips when those
+// are not deployed.
 describe('Escrow v2 subsidy modes (OPF + OneTime, REFUND_ONLY + PREPAID_ONLY)', () => {
   // SubsidyModeConfig enum: BOTH=0, REFUND_ONLY=1, PREPAID_ONLY=2
   const MODE_REFUND_ONLY = 1
@@ -132,7 +134,12 @@ describe('Escrow v2 subsidy modes (OPF + OneTime, REFUND_ONLY + PREPAID_ONLY)', 
     if (!artifactsAddresses) {
       artifactsAddresses = getOceanArtifactsAdresses().development
     }
-    escrowAddress = artifactsAddresses?.Escrow
+    // Transact through the same escrow the indexer tracks: enterprise nodes
+    // (isEnterprise) resolve to EnterpriseEscrow, otherwise plain Escrow. Hardcoding
+    // Escrow here would mismatch an enterprise indexer and leave events unindexed.
+    escrowAddress =
+      getEscrowAddressForChain(DEVELOPMENT_CHAIN_ID, config.isEnterprise) ??
+      artifactsAddresses?.Escrow
     paymentToken = artifactsAddresses?.Ocean
 
     provider = new JsonRpcProvider('http://127.0.0.1:8545')
