@@ -210,6 +210,12 @@ jobs:
 
   test_system:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # escrow: plain Escrow, fee-token check skipped.
+        # enterprise: real EnterpriseEscrow and fee-token check against the EnterpriseFeeCollector.
+        contracts: ['escrow', 'enterprise']
 
     steps:
       - name: Checkout code
@@ -305,10 +311,40 @@ jobs:
             [ -f "$HOME/.ocean/ocean-contracts/artifacts/ready" ] && break
           done
       - name: Use regular Escrow for system tests
+        if: matrix.contracts == 'escrow'
         run: |
           SYSTEM_TEST_ADDRESS_FILE="${RUNNER_TEMP}/address.system-tests.json"
           jq 'del(.development.EnterpriseEscrow)' "${HOME}/.ocean/ocean-contracts/artifacts/address.json" > "${SYSTEM_TEST_ADDRESS_FILE}"
           echo "ADDRESS_FILE=${SYSTEM_TEST_ADDRESS_FILE}" >> "$GITHUB_ENV"
+      - name: Use EnterpriseEscrow and allow Ocean on the EnterpriseFeeCollector
+        id: enterprise
+        if: matrix.contracts == 'enterprise'
+        working-directory: ${{ github.workspace }}/ocean-node
+        run: |
+          jq '.development.Escrow = .development.EnterpriseEscrow' "${ADDRESS_FILE}" > "${RUNNER_TEMP}/address.json"
+          cp "${RUNNER_TEMP}/address.json" "${ADDRESS_FILE}"
+          node --input-type=module <<'EOF'
+          import { Contract, JsonRpcProvider, parseUnits } from 'ethers'
+          import { readFileSync } from 'node:fs'
+          import Collector from '@oceanprotocol/contracts/artifacts/contracts/communityFee/EnterpriseFeeCollector.sol/EnterpriseFeeCollector.json' with { type: 'json' }
+
+          const { EnterpriseFeeCollector, Ocean } = JSON.parse(
+            readFileSync(process.env.ADDRESS_FILE, 'utf8')
+          ).development
+          const provider = new JsonRpcProvider('http://127.0.0.1:8545')
+          const collector = new Contract(EnterpriseFeeCollector, Collector.abi, provider)
+          if (!(await collector.isTokenAllowed(Ocean))) {
+            const owner = (await collector.owner()).toLowerCase()
+            const accounts = await provider.listAccounts()
+            const signer = accounts.find((a) => a.address.toLowerCase() === owner)
+            if (!signer) throw new Error(`collector owner ${owner} is not an unlocked barge account`)
+            const tx = await collector
+              .connect(signer)
+              .updateToken(Ocean, 1n, parseUnits('1000', 18), parseUnits('0.001', 18), true)
+            await tx.wait()
+          }
+          EOF
+          echo "fee_tokens={\"8996\": \"$(jq -r '.development.Ocean' "${ADDRESS_FILE}")\"}" >> "$GITHUB_OUTPUT"
       - name: Configure escrow timeout for system tests
         run: echo "ESCROW_CLAIM_TIMEOUT=$(date +%s)" >> "$GITHUB_ENV"
 
@@ -344,9 +380,11 @@ jobs:
           RPCS: '{ "8996": {"rpc": "http://127.0.0.1:8545", "chainId": 8996, "network": "development", "chunkSize": 100} }'
           INDEXER_NETWORKS: '[8996]'
           DB_URL: 'http://localhost:9200'
-          FEE_TOKENS: '{ "1": "0x967da4048cD07aB37855c090aAF366e4ce1b9F48", "137": "0x282d8efCe846A88B159800bd4130ad77443Fa1A1", "80001": "0xd8992Ed72C445c35Cb4A2be468568Ed1079357c8", "56": "0xDCe07662CA8EbC241316a15B611c89711414Dd1a" }'
+          # the fee-token check would reject the other chains' tokens (no RPC for them)
+          FEE_TOKENS: >-
+            ${{ steps.enterprise.outputs.fee_tokens || '{ "1": "0x967da4048cD07aB37855c090aAF366e4ce1b9F48", "137": "0x282d8efCe846A88B159800bd4130ad77443Fa1A1", "80001": "0xd8992Ed72C445c35Cb4A2be468568Ed1079357c8", "56": "0xDCe07662CA8EbC241316a15B611c89711414Dd1a" }' }}
           FEE_AMOUNT: '{ "amount": 1, "unit": "MB" }'
-          SKIP_FEE_TOKEN_VALIDATION: 'true'
+          SKIP_FEE_TOKEN_VALIDATION: ${{ matrix.contracts == 'escrow' }}
           AUTHORIZED_DECRYPTERS: '["0xe2DD09d719Da89e5a3D0F2549c7E24566e947260"]'
           P2P_ENABLE_UPNP: 'false'
           P2P_ENABLE_AUTONAT: 'false'
