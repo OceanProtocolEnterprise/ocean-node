@@ -1,5 +1,6 @@
 import express from 'express'
 import { HTTP_LOGGER } from '../../utils/logging/common.js'
+import { getPackageVersion } from '../../utils/version.js'
 export const rootEndpointRoutes = express.Router()
 
 rootEndpointRoutes.get('/', (req, res) => {
@@ -14,6 +15,6 @@ rootEndpointRoutes.get('/', (req, res) => {
     providerAddress: keyManager.getEthAddress(),
     nodePublicKey: keyManager.getPublicKey(),
     software: 'Ocean-Node',
-    version: '0.0.1'
+    version: getPackageVersion()
   })
 })
