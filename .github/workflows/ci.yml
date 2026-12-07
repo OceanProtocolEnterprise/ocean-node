@@ -270,6 +270,9 @@ jobs:
         with:
           persist-credentials: false
           repository: 'oceanprotocol/ocean-cli'
+          # ocean-cli v3.0.0+ needs ocean.js 11; keep it on the last commit built
+          # against ocean.js 10.x until ocean.js below is bumped too.
+          ref: '8ebca9de6eaa077a723040a9e68cde36a3c5f535'
           path: 'ocean-cli'
       - name: Checkout Ocean-js
         uses: actions/checkout@v7
@@ -349,7 +352,9 @@ jobs:
         run: echo "ESCROW_CLAIM_TIMEOUT=$(date +%s)" >> "$GITHUB_ENV"
 
       - name: docker logs
-        run: docker logs ocean-contracts-1 && docker logs ocean-typesense-1
+        run: |
+          docker logs ocean-contracts-1 || echo "No ocean-contracts-1 container"
+          docker logs ocean-typesense-1 || echo "No ocean-typesense-1 container"
         if: ${{ failure() }}
 
       - name: Build Docker registry auths
@@ -417,11 +422,10 @@ jobs:
           AVOID_LOOP_RUN: true
       - name: Show Ocean Node logs on failure
         if: failure()
-        working-directory: ${{ github.workspace }}/ocean-node
         run: |
           echo "=== Ocean Node Logs ==="
-          if [ -f ocean-node.log ]; then
-            cat ocean-node.log
+          if [ -f ocean-node/ocean-node.log ]; then
+            cat ocean-node/ocean-node.log
           else
             echo "No ocean-node.log file found"
           fi
