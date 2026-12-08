@@ -1,0 +1,198 @@
+import { expect } from 'chai'
+import fsp from 'fs/promises'
+import os from 'os'
+import path from 'path'
+import { Readable } from 'stream'
+import { Wallet } from 'ethers'
+
+import type { OceanNode } from '../../OceanNode.js'
+import { PersistentStorageLocalFS } from '../../components/persistentStorage/PersistentStorageLocalFS.js'
+import { PersistentStorageDownloadFileHandler } from '../../components/core/handler/persistentStorage.js'
+import type {
+  BucketRegistry,
+  BucketRow
+} from '../../components/database/BucketRegistry.js'
+import { PROTOCOL_COMMANDS } from '../../utils/constants.js'
+
+// Minimal in-memory bucket registry; this suite exercises range/offset reads, not
+// DB-backed bucket metadata or sharing.
+class InMemoryBucketRegistry implements BucketRegistry {
+  private rows = new Map<string, BucketRow>()
+
+  // eslint-disable-next-line require-await
+  async upsertBucket(
+    bucketId: string,
+    owner: string,
+    accessListJson: string,
+    createdAt: number,
+    label: string | null
+  ): Promise<void> {
+    const existing = this.rows.get(bucketId)
+    if (existing) {
+      existing.accessListJson = accessListJson
+      return
+    }
+    this.rows.set(bucketId, { bucketId, owner, accessListJson, createdAt, label })
+  }
+
+  // eslint-disable-next-line require-await
+  async getBucket(bucketId: string): Promise<BucketRow | null> {
+    return this.rows.get(bucketId) ?? null
+  }
+
+  // eslint-disable-next-line require-await
+  async listBucketsByOwner(owner: string): Promise<BucketRow[]> {
+    return [...this.rows.values()]
+      .filter((r) => r.owner === owner)
+      .sort((a, b) => a.createdAt - b.createdAt)
+  }
+
+  // eslint-disable-next-line require-await
+  async deleteBucket(bucketId: string): Promise<boolean> {
+    return this.rows.delete(bucketId)
+  }
+
+  // eslint-disable-next-line require-await
+  async updateBucketLabel(
+    bucketId: string,
+    owner: string,
+    label: string | null
+  ): Promise<boolean> {
+    const row = this.rows.get(bucketId)
+    if (!row || row.owner !== owner) return false
+    row.label = label
+    return true
+  }
+}
+
+describe('PersistentStorageDownloadFileHandler Range/offset support', () => {
+  const owner = Wallet.createRandom().address
+  const content = Buffer.from('0123456789abcdefghij') // 20 bytes
+  const fileName = 'data.bin'
+
+  let folder: string
+  let bucketId: string
+  let handler: PersistentStorageDownloadFileHandler
+
+  const download = (offset?: number) =>
+    handler.handle({
+      command: PROTOCOL_COMMANDS.PERSISTENT_STORAGE_DOWNLOAD_FILE,
+      consumerAddress: owner,
+      signature: '0x',
+      nonce: '1',
+      bucketId,
+      fileName,
+      offset
+    } as any)
+
+  const readAll = async (stream: NodeJS.ReadableStream): Promise<Buffer> => {
+    const chunks: Buffer[] = []
+    for await (const c of stream) chunks.push(Buffer.from(c))
+    return Buffer.concat(chunks)
+  }
+
+  before(async () => {
+    folder = await fsp.mkdtemp(path.join(os.tmpdir(), 'ocean-ps-range-'))
+    let backend: PersistentStorageLocalFS
+    const fakeNode = {
+      getConfig: () => ({
+        persistentStorage: {
+          enabled: true,
+          type: 'localfs',
+          accessLists: [] as any[],
+          options: { folder }
+        }
+      }),
+      getPersistentStorage: () => backend
+    } as unknown as OceanNode
+    backend = new PersistentStorageLocalFS(fakeNode, new InMemoryBucketRegistry())
+    ;({ bucketId } = await backend.createNewBucket([], owner))
+    await backend.uploadFile(bucketId, fileName, Readable.from([content]), owner)
+
+    handler = new PersistentStorageDownloadFileHandler(fakeNode)
+    // Bypass rate limiting / signature checks: not under test here.
+    handler.verifyParamsAndRateLimits = () =>
+      Promise.resolve({ stream: null, status: { httpStatus: 200, error: null } })
+    handler.validateTokenOrSignature = () =>
+      Promise.resolve({
+        stream: null,
+        status: { httpStatus: 200, error: null },
+        consumerAddress: owner
+      } as any)
+  })
+
+  after(async () => {
+    await fsp.rm(folder, { recursive: true, force: true })
+  })
+
+  it('offset undefined returns 200 full body without Content-Range', async () => {
+    const res = await download(undefined)
+    expect(res.status.httpStatus).to.equal(200)
+    expect(res.status.headers['Accept-Ranges']).to.equal('bytes')
+    expect(res.status.headers['Content-Range']).to.equal(undefined)
+    expect((await readAll(res.stream as NodeJS.ReadableStream)).equals(content)).to.equal(
+      true
+    )
+  })
+
+  it('offset 0 returns 200 full body', async () => {
+    const res = await download(0)
+    expect(res.status.httpStatus).to.equal(200)
+    expect(res.status.headers['Content-Range']).to.equal(undefined)
+    expect((await readAll(res.stream as NodeJS.ReadableStream)).equals(content)).to.equal(
+      true
+    )
+  })
+
+  it('offset > 0 returns 206 with correct headers and tail bytes', async () => {
+    const res = await download(5)
+    expect(res.status.httpStatus).to.equal(206)
+    expect(res.status.headers['Content-Range']).to.equal('bytes 5-19/20')
+    expect(res.status.headers['Content-Length']).to.equal('15')
+    expect((await readAll(res.stream as NodeJS.ReadableStream)).toString()).to.equal(
+      '56789abcdefghij'
+    )
+  })
+
+  it('offset = size - 1 returns the last byte', async () => {
+    const res = await download(19)
+    expect(res.status.httpStatus).to.equal(206)
+    expect(res.status.headers['Content-Range']).to.equal('bytes 19-19/20')
+    expect((await readAll(res.stream as NodeJS.ReadableStream)).toString()).to.equal('j')
+  })
+
+  it('offset === size returns 416 with Content-Range bytes */size and no stream', async () => {
+    const res = await download(20)
+    expect(res.status.httpStatus).to.equal(416)
+    expect(res.stream).to.equal(null)
+    expect(res.status.headers['Content-Range']).to.equal('bytes */20')
+  })
+
+  it('offset > size returns 416', async () => {
+    const res = await download(1000)
+    expect(res.status.httpStatus).to.equal(416)
+    expect(res.status.headers['Content-Range']).to.equal('bytes */20')
+  })
+
+  it('rejects invalid offsets with 400 (negative, fractional, NaN, unsafe)', async () => {
+    for (const bad of [-1, 1.5, NaN, Number.MAX_SAFE_INTEGER + 2]) {
+      const res = await download(bad)
+      expect(res.status.httpStatus, `offset ${bad}`).to.equal(400)
+      expect(res.stream).to.equal(null)
+    }
+  })
+
+  it('offset on a missing file does not return 206/416', async () => {
+    const res = await handler.handle({
+      command: PROTOCOL_COMMANDS.PERSISTENT_STORAGE_DOWNLOAD_FILE,
+      consumerAddress: owner,
+      signature: '0x',
+      nonce: '1',
+      bucketId,
+      fileName: 'missing.bin',
+      offset: 5
+    } as any)
+    expect(res.status.httpStatus).to.not.be.oneOf([200, 206, 416])
+    expect(res.stream).to.equal(null)
+  })
+})

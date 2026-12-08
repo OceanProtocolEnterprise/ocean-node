@@ -457,7 +457,8 @@ describe('**********         Trusted algorithms Flow', () => {
     const messageHashBytes = createHashForSignature(
       consumerAddress,
       nonce,
-      PROTOCOL_COMMANDS.COMPUTE_START
+      PROTOCOL_COMMANDS.COMPUTE_START,
+      oceanNode.getKeyManager().getPeerIdString()
     )
     const signature = await safeSign(consumerAccount, messageHashBytes)
     const startComputeTask: PaidComputeStartCommand = {

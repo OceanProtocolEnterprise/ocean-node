@@ -2,6 +2,7 @@
 import { Readable, PassThrough } from 'stream'
 import path from 'path'
 import {
+  C2DClusterType,
   C2DStatusNumber,
   C2DStatusText,
   DBComputeJobMetadata
@@ -9,6 +10,7 @@ import {
 import type {
   C2DClusterInfo,
   ComputeEnvironment,
+  ComputeEnvironmentServiceOnDemand,
   ComputeAlgorithm,
   ComputeOutput,
   ComputeAsset,
@@ -60,7 +62,12 @@ import { CORE_LOGGER } from '../../utils/logging/common.js'
 import { checkUrlHost, getSafeDispatcher } from '../../utils/safeUrl.js'
 import { fetchHeadersTimeout } from '../../utils/http.js'
 import { errorSummary, safeStringify } from '../../utils/logging/redact.js'
-import { ENVIRONMENT_VARIABLES, JobType } from '../../utils/constants.js'
+import {
+  ENVIRONMENT_VARIABLES,
+  JobType,
+  ZERO_PAYMENT_TX,
+  isZeroPaymentTx
+} from '../../utils/constants.js'
 import { FindDdoHandler } from '../core/handler/ddoHandler.js'
 import { OceanNode } from '../../OceanNode.js'
 import { KeyManager } from '../KeyManager/index.js'
@@ -85,9 +92,12 @@ import {
   ServiceStatusText,
   SERVICE_START_PENDING_STATUSES,
   isStoppedLike,
-  DEFAULT_BUILD_TIMEOUT_SECONDS
+  DEFAULT_BUILD_TIMEOUT_SECONDS,
+  MAX_SERVICE_PORTS,
+  DEFAULT_SERVICE_HOST_PORT_RANGE
 } from '../../@types/C2D/ServiceOnDemand.js'
 import type {
+  ServiceEndpoint,
   ServiceJob,
   ServiceImagePullProgress,
   ServiceModelDownload,
@@ -96,12 +106,15 @@ import type {
 import {
   ImagePullTracker,
   probeCandidates,
-  runReadinessProbe,
+  runServiceProbe,
   PROBE_INITIAL_DELAY_SECONDS,
   PROBE_PERIOD_SECONDS,
   READY_PROBE_PERIOD_SECONDS,
-  READINESS_WARN_AFTER_SECONDS
+  READINESS_WARN_AFTER_SECONDS,
+  DOWNLOAD_STALL_SECONDS
 } from './serviceReadiness.js'
+import { buildServiceEndpoints, tlsNameFor } from './serviceTls.js'
+import { CaddyProxy } from './caddyProxy.js'
 import { resolveServiceEngine, type ServiceEngineProfile } from './serviceEngines.js'
 import {
   buildModelDownload,
@@ -120,10 +133,17 @@ import { resolveServiceImage } from './serviceResourceMatching.js'
 import {
   SERVICE_OUTPUTS_PATH,
   ServiceResultError,
+  ComputeResultError,
   emptyOutputsDirTar,
   tarToZip,
   type ServiceResult
 } from './serviceOutputsZip.js'
+import {
+  collectServiceLogs,
+  savedServiceLogsStream,
+  SERVICE_LOGS_MAX_FILES,
+  SERVICE_LOGS_TAIL_ENTRIES
+} from './serviceLogs.js'
 import {
   buildServiceHfPlan,
   getServiceHfMirrorSettings,
@@ -148,7 +168,10 @@ import {
   allocateHostPort,
   releaseHostPort,
   reserveHostPort,
+  reserveSpecificHostPort,
+  HostPortUnavailableError,
   seedAllocatedPorts,
+  reservedHostPortsInRange,
   userDataToEnv,
   decryptUserData
 } from '../core/service/utils.js'
@@ -209,6 +232,18 @@ const logDockerCleanupError = (e: any, msg: string) =>
 // exhausting the host's pid space. Overridable per resource via init.advanced.PidsLimit,
 // which a multi-process (one-worker-per-GPU) model server needs.
 const SERVICE_DEFAULT_PIDS_LIMIT = 512
+
+// A TLS port's host port belongs to Caddy, so the container does not publish it
+function servicePortBindings(endpoints: ServiceEndpoint[]) {
+  const PortBindings: Record<string, Array<{ HostPort: string }>> = {}
+  const ExposedPorts: Record<string, Record<string, never>> = {}
+  for (const ep of endpoints) {
+    ExposedPorts[`${ep.containerPort}/tcp`] = {}
+    if (!ep.tls)
+      PortBindings[`${ep.containerPort}/tcp`] = [{ HostPort: String(ep.hostPort) }]
+  }
+  return { PortBindings, ExposedPorts }
+}
 
 export class C2DEngineDocker extends C2DEngine {
   private envs: ComputeEnvironment[] = []
@@ -275,6 +310,11 @@ export class C2DEngineDocker extends C2DEngine {
   private manifestCheckedAt: Map<string, number> = new Map()
   // serviceId -> containerId the "still not ready" warning was logged for.
   private readinessWarned: Map<string, string> = new Map()
+  // serviceId -> when its listed download last moved, for a generically probed service.
+  private downloadProgress: Map<
+    string,
+    { containerId: string; downloadedBytes: number; filesComplete: number; at: number }
+  > = new Map()
   // serviceId -> manifest folder path -> last `du`.
   private manifestDirSizes: Map<
     string,
@@ -291,6 +331,9 @@ export class C2DEngineDocker extends C2DEngine {
   // calls — so stop() can drain them before returning. Otherwise an op could outlive
   // stop() and race a restarted engine on the same shared DB.
   private serviceOpPromises: Set<Promise<unknown>> = new Set()
+  private caddy: CaddyProxy | null = null // only on the TLS engine
+  private tlsSync: Promise<boolean> = Promise.resolve(true)
+  private tlsSyncQueued = false
   private imageCleanupTimer: NodeJS.Timeout | null = null
   private paymentClaimTimer: NodeJS.Timeout | null = null
   private scanDBUpdateTimer: NodeJS.Timeout | null = null
@@ -316,7 +359,6 @@ export class C2DEngineDocker extends C2DEngine {
     config: OceanNodeConfig
   ) {
     super(clusterConfig, db, escrow, keyManager, config)
-
     this.docker = null
     if (clusterConfig.connection.socketPath) {
       try {
@@ -326,6 +368,13 @@ export class C2DEngineDocker extends C2DEngine {
           `C2D Engine ${clusterConfig.hash}: could not create Docker client (${clusterConfig.connection.socketPath}): ${e.message}`
         )
       }
+    }
+    if (this.docker && this.isTlsEngine()) {
+      this.caddy = new CaddyProxy(this.docker, keyManager.getEthAddress())
+      if (clusterConfig.connection.serviceOnDemand && !this.tlsNodeHost())
+        CORE_LOGGER.info(
+          "Service TLS off: set serviceOnDemand.nodeHost to the node's public IP or domain"
+        )
     }
     this.retentionDays = clusterConfig.connection.imageRetentionDays || 7
     this.cleanupInterval = clusterConfig.connection.imageCleanupInterval
@@ -810,8 +859,11 @@ export class C2DEngineDocker extends C2DEngine {
     await this.rebuildCpuAllocations()
     await this.rebuildServiceCpuAllocations()
 
-    // Re-seed the in-memory allocated-host-port set from running service jobs (handles node restart)
-    await seedAllocatedPorts(this.db, this.getC2DConfig().hash).catch((e) => {
+    // Re-seed the in-memory allocated-host-port set from running service jobs (handles node
+    // restart). Host-wide (all clusters) so a reservation held by a daemon that was removed from
+    // config is still honored for its paid window — see seedAllocatedPorts. Idempotent, so it is
+    // harmless that each engine runs it at boot.
+    await seedAllocatedPorts(this.db).catch((e) => {
       CORE_LOGGER.error(`Could not seed allocated service ports: ${e.message}`)
     })
 
@@ -949,6 +1001,8 @@ export class C2DEngineDocker extends C2DEngine {
       await Promise.allSettled([...this.serviceProbesInFlight.values()])
       this.serviceProbesInFlight.clear()
     }
+    // A late Caddy load must not overwrite the next engine's config
+    await this.tlsSync
     this.isInternalLoopRunning = false
     // Release any GPU metrics backends (e.g. nvmlShutdown). Best-effort, never throws; the
     // optional chain also covers engines built without the constructor (e.g. test doubles).
@@ -1182,7 +1236,10 @@ export class C2DEngineDocker extends C2DEngine {
                 claim.cost,
                 claim.proof,
                 JobType.COMPUTE,
-                claim.job.payment!.subsidyProviders ?? null
+                claim.job.payment!.subsidyProviders ?? null,
+                // Mirror the lock: only a sentinel lock skips the claim. A real lock whose claim
+                // cost rounds to 0 is still claimed (releases it), never stranded on-chain.
+                claim.job.payment!.lockTx
               )
               if (txId) {
                 if (claim.job.payment) {
@@ -1273,8 +1330,12 @@ export class C2DEngineDocker extends C2DEngine {
         job.status = C2DStatusNumber.JobFinished
         job.statusText = C2DStatusText.JobFinished
         if (job.payment) {
-          job.payment.cancelTx = 'nolock'
-          job.payment.claimTx = 'nolock'
+          // A zero-amount paid job never created an on-chain lock (lockTx is the 0xempty
+          // sentinel), so getLocks found nothing — that is expected, not an anomaly. Record the
+          // claim as 0xempty too, rather than the "nolock" marker used for genuinely orphaned jobs.
+          const emptyTx = isZeroPaymentTx(job.payment.lockTx)
+          job.payment.cancelTx = emptyTx ? ZERO_PAYMENT_TX : 'nolock'
+          job.payment.claimTx = emptyTx ? ZERO_PAYMENT_TX : 'nolock'
         }
         await this.db.updateJob(job)
       }
@@ -1379,6 +1440,56 @@ export class C2DEngineDocker extends C2DEngine {
     }
   }
 
+  // Build the daemon-level Service-on-Demand port-discovery block (range + in-use host ports)
+  // ONCE per getComputeEnvironments call. Returned undefined when this daemon has no
+  // Service-on-Demand config (or it is disabled / has no reachable nodeHost), in which case the
+  // field is simply omitted from the environments. `usedHostPorts` is the union of two sources:
+  //   1. running service jobs' endpoint host ports (persisted, authoritative — includes every
+  //      status that still holds a reservation, Starting through Stopped),
+  //   2. in-memory reservations (covers the brief in-flight window after a start reserves a port
+  //      but before its job endpoints are persisted).
+  // Both are filtered to this daemon's hostPortRange. The DB read is intentionally host-wide
+  // (ALL clusters, not just this cluster's hash) and then range-filtered: a host port is a
+  // host-wide resource, and because ranges are guaranteed disjoint across active daemons
+  // (assertNoOverlappingServiceHostPortRanges), everything a job holds inside THIS range belongs
+  // to this daemon — INCLUDING a port still held by a paid service of a daemon that was since
+  // disabled or re-ranged onto a range this daemon now owns. Scoping to clusterHash would miss
+  // that stale port and advertise it as free. (The allocator's own OS-freeness check in
+  // reserveSpecificHostPort / allocateHostPort is the authoritative backstop that still prevents
+  // a double-bind in that transition; this only keeps the advertised snapshot honest.)
+  // Best-effort snapshot: the start handler's charge-safe reservation remains the real guarantee.
+  private async buildServiceOnDemandPortInfo(): Promise<
+    ComputeEnvironmentServiceOnDemand | undefined
+  > {
+    const sod = this.getC2DConfig().connection?.serviceOnDemand
+    if (!sod?.enabled || !sod.nodeHost) return undefined
+    const range: [number, number] = sod.hostPortRange ?? DEFAULT_SERVICE_HOST_PORT_RANGE
+    const used = new Set<number>()
+    try {
+      const jobs = await this.db.getRunningServiceJobs() // host-wide; range-filtered below
+      // Every non-terminal job (getRunningServiceJobs excludes Expired) still holds its reservation
+      // until it is finalized — same rule as seedAllocatedPorts — so the advertised snapshot and
+      // the allocator's in-memory set stay aligned.
+      for (const job of jobs)
+        for (const ep of job.endpoints ?? [])
+          if (ep.hostPort >= range[0] && ep.hostPort <= range[1]) used.add(ep.hostPort)
+    } catch (e) {
+      // Degrade gracefully: a DB hiccup must not fail the whole environments response. The
+      // in-memory reservations below still give a partial, safe-side view.
+      CORE_LOGGER.warn(
+        `buildServiceOnDemandPortInfo: could not read running service jobs for ` +
+          `${this.getC2DConfig().hash}: ${e?.message}`
+      )
+    }
+    for (const port of reservedHostPortsInRange(range)) used.add(port)
+    return {
+      nodeHost: sod.nodeHost,
+      hostPortRange: range,
+      usedHostPorts: [...used].sort((a, b) => a - b),
+      maxPortsPerService: MAX_SERVICE_PORTS
+    }
+  }
+
   public override async getComputeEnvironments(
     chainId?: number
   ): Promise<ComputeEnvironment[]> {
@@ -1386,6 +1497,9 @@ export class C2DEngineDocker extends C2DEngine {
      * Returns all cluster's compute environments, filtered by a specific chainId if needed. Env's id already contains the cluster hash
      */
     if (!this.docker) return []
+    // Daemon-wide, computed once and stamped identically onto every env below: ports belong to
+    // the host the Docker socket runs on, not to a single environment.
+    const serviceOnDemandPortInfo = await this.buildServiceOnDemandPortInfo()
     const filteredEnvs = []
     // Rebuilt fresh each call from the inUse/total this method already stamps below — read
     // by the OTel compute gauge callback (`telemetry/computeGauges.ts`), never written there.
@@ -1395,10 +1509,12 @@ export class C2DEngineDocker extends C2DEngine {
     // rather than overwriting it with a partial sum.
     let queuedTotal = 0
     let queuedFreeTotal = 0
+    const secureTls = !!this.caddy?.certReady
     // const systemInfo = this.docker ? await this.docker.info() : null
     for (const env of this.envs) {
       if (!chainId || (env.fees && Object.hasOwn(env.fees, String(chainId)))) {
         const computeEnv = JSON.parse(JSON.stringify(env))
+        computeEnv.features = { ...computeEnv.features, secureTls }
 
         // TO DO - At some point in time we need to handle multiple runtimes
         // console.log('********************************')
@@ -1469,6 +1585,15 @@ export class C2DEngineDocker extends C2DEngine {
             `[metrics] env resource snapshot failed for ${computeEnv?.id}: ${e?.message}`
           )
         }
+
+        // Stamp the daemon-level port-discovery block. Each env gets its own copy so a later
+        // consumer mutating one env's block cannot bleed into another's.
+        if (serviceOnDemandPortInfo)
+          computeEnv.serviceOnDemand = {
+            ...serviceOnDemandPortInfo,
+            hostPortRange: [...serviceOnDemandPortInfo.hostPortRange],
+            usedHostPorts: [...serviceOnDemandPortInfo.usedHostPorts]
+          }
 
         filteredEnvs.push(computeEnv)
       }
@@ -2184,20 +2309,40 @@ export class C2DEngineDocker extends C2DEngine {
         if (i.type === 'output') {
           const file = path.join(this.getStoragePath(), jobId, 'data/outputs', i.filename)
           const { size } = statSync(file)
-          if (!Number.isSafeInteger(offset) || offset < 0 || offset > size) {
-            throw new Error(
-              `Invalid result offset ${offset} for ${i.filename} (${size} bytes)`
+          // `offset >= size` (for offset > 0) is unsatisfiable per RFC 7233; rejecting it here
+          // also prevents a malformed `bytes <offset>-<size-1>/<size>` when offset === size.
+          // offset 0 on a 0-byte file stays a valid full (empty) read, matching the persistent
+          // storage endpoint.
+          if (
+            !Number.isSafeInteger(offset) ||
+            offset < 0 ||
+            (offset > 0 && offset >= size)
+          ) {
+            // A range past the end of the result is a client error (416), not a server fault.
+            // `size` travels with it so the handler can emit `Content-Range: bytes */size`.
+            throw new ComputeResultError(
+              416,
+              `Invalid result offset ${offset} for ${i.filename} (${size} bytes)`,
+              size
             )
+          }
+          const headers: Record<string, string> = {
+            'Content-Type': i.filename.endsWith('.zip')
+              ? 'application/zip'
+              : 'application/x-tar',
+            'Content-Disposition': `attachment; filename="${jobId}-${i.filename}"`,
+            'Content-Length': String(size - offset),
+            // Advertise range support so clients know they may resume this result.
+            'Accept-Ranges': 'bytes'
+          }
+          // A real partial read carries a Content-Range; the HTTP route keys the 206
+          // status off this header's presence.
+          if (offset > 0) {
+            headers['Content-Range'] = `bytes ${offset}-${size - 1}/${size}`
           }
           return {
             stream: createReadStream(file, offset > 0 ? { start: offset } : undefined),
-            headers: {
-              'Content-Type': i.filename.endsWith('.zip')
-                ? 'application/zip'
-                : 'application/x-tar',
-              'Content-Disposition': `attachment; filename="${jobId}-${i.filename}"`,
-              'Content-Length': String(size - offset)
-            }
+            headers
           }
         }
       }
@@ -2373,6 +2518,11 @@ export class C2DEngineDocker extends C2DEngine {
           )
         )
       }
+      // Not awaited: a first sync can pull the Caddy image; at most one loop sync in flight
+      if (!this.tlsSyncQueued) {
+        this.tlsSyncQueued = true
+        this.syncServiceTls().finally(() => (this.tlsSyncQueued = false))
+      }
       CORE_LOGGER.resetThrottle(`c2d-internal-loop-${this.getC2DConfig().hash}`)
     } catch (e) {
       // runs every tick: log the first failure, then at most once per interval
@@ -2527,6 +2677,12 @@ export class C2DEngineDocker extends C2DEngine {
       }
 
       // No active build abort → orphan (the process running build/pull died).
+      // The job list comes from a search, which can be older than the last write of
+      // pullImage/buildImage. A real-time read tells if the job has already moved on.
+      const [current] = await this.db.getJob(job.jobId)
+      if (current && current.status !== job.status) {
+        return
+      }
       const isBuild = job.status === C2DStatusNumber.BuildImage
       const nowSec = Date.now() / 1000
       job.status = isBuild
@@ -4614,6 +4770,124 @@ export class C2DEngineDocker extends C2DEngine {
     }
   }
 
+  // Docker deletes a container's logs together with the container, so they are saved to the
+  // service's folder first, for SERVICE_GET_STREAMABLE_LOGS to serve after a stop or expiry.
+  // Call it after stopping the container, so its log is final and the follow read ends on its
+  // own, and before removing it. Bucket services need it too: the bucket holds only
+  // /data/outputs. Never throws, because losing the logs must not block a teardown. The caller
+  // persists the job before removing the container: from then on the file is the only copy, and
+  // a crash before the record is written would leave it on disk with nothing pointing to it.
+  private async saveServiceLogs(
+    job: ServiceJob,
+    container: Dockerode.Container
+  ): Promise<void> {
+    const saved = job.logArchives ?? []
+    // A teardown retried after a failure must not save the same container twice.
+    if (saved.some((a) => a.containerId === container.id)) return
+    const index = saved.reduce((next, a) => Math.max(next, a.index + 1), 0)
+    const filename = `logs-${index}.log`
+    let partialPath: string | undefined
+    try {
+      let source: NodeJS.ReadableStream
+      try {
+        // Timestamped, so a `since` filter still works on the saved file.
+        source = (await container.logs({
+          stdout: true,
+          stderr: true,
+          follow: true,
+          timestamps: true,
+          tail: SERVICE_LOGS_TAIL_ENTRIES
+        })) as unknown as NodeJS.ReadableStream
+      } catch (e: any) {
+        if (e?.statusCode === 404) {
+          CORE_LOGGER.debug(`service ${job.serviceId}: no logs to save: ${e.message}`)
+          return
+        }
+        throw e
+      }
+      const { data, droppedBytes, cutShort } = await collectServiceLogs(source, {
+        tail: SERVICE_LOGS_TAIL_ENTRIES
+      })
+      if (cutShort) {
+        CORE_LOGGER.warn(
+          `service ${job.serviceId}: reading the logs of container ${container.id} timed out — saving what was read`
+        )
+      }
+      if (!data.length) {
+        CORE_LOGGER.debug(
+          `service ${job.serviceId}: container ${container.id} logged nothing`
+        )
+        return
+      }
+      const folder = this.getServiceOutputsFolder(job.serviceId)
+      const finalPath = path.join(folder, filename)
+      partialPath = finalPath + '.partial'
+      mkdirSync(folder, { recursive: true })
+      writeFileSync(partialPath, data)
+      renameSync(partialPath, finalPath)
+      const listed = [
+        ...saved,
+        {
+          index,
+          filename,
+          filesize: data.length,
+          createdAt: Date.now(),
+          containerId: container.id,
+          ...(droppedBytes ? { droppedBytes } : {}),
+          ...(cutShort ? { cutShort } : {})
+        }
+      ].sort((a, b) => a.index - b.index)
+      // Only the newest SERVICE_LOGS_MAX_FILES are kept, so restarting in a loop can't fill the
+      // disk. The oldest go only after the new file is written, so a failed save loses nothing.
+      const excess = listed.length - SERVICE_LOGS_MAX_FILES
+      const kept: typeof listed = []
+      listed.forEach((archive, i) => {
+        if (i >= excess) {
+          kept.push(archive)
+          return
+        }
+        try {
+          rmSync(path.join(folder, archive.filename), { force: true })
+        } catch (rmError: any) {
+          // Stays listed, so the next save tries again and nothing is left on disk unaccounted for.
+          kept.push(archive)
+          CORE_LOGGER.error(
+            `service ${job.serviceId}: could not delete the old log ${archive.filename}: ${
+              rmError?.message ?? rmError
+            }`
+          )
+        }
+      })
+      job.logArchives = kept
+      const deleted = listed.length - kept.length
+      CORE_LOGGER.info(
+        `service ${job.serviceId}: saved the logs of container ${container.id} to ${filename}, ` +
+          `${data.length} bytes` +
+          (droppedBytes ? `, ${droppedBytes} older bytes dropped` : '') +
+          (deleted ? `, ${deleted} older container log(s) deleted` : '')
+      )
+    } catch (e: any) {
+      // Guarded on its own: rmSync throws on more than a missing file (a permission error, or a
+      // directory in the way), and escaping from here would stop the teardown this must not block.
+      if (partialPath) {
+        try {
+          rmSync(partialPath, { force: true })
+        } catch (cleanupError: any) {
+          CORE_LOGGER.error(
+            `service ${job.serviceId}: could not remove ${partialPath}: ${
+              cleanupError?.message ?? cleanupError
+            }`
+          )
+        }
+      }
+      CORE_LOGGER.error(
+        `service ${job.serviceId}: failed to save the logs of container ${container.id}: ${
+          e?.message ?? e
+        }`
+      )
+    }
+  }
+
   // Streams a container's /data/outputs into another one — created, not yet started — as a
   // tar straight between the two, so a restart keeps what the service wrote. The source may be
   // stopped and off its (already removed) network: Docker reads a stopped container's
@@ -4704,7 +4978,9 @@ export class C2DEngineDocker extends C2DEngine {
     serviceId: string,
     userData?: string,
     metadata?: DBComputeJobMetadata,
-    outputBucketId?: string
+    outputBucketId?: string,
+    requestedHostPorts?: Record<string, number>,
+    secureTls?: number[]
   ): Promise<ServiceJob | null> {
     validateJobMetadataSize(metadata)
     const containerImage = resolveServiceImage(
@@ -4735,7 +5011,9 @@ export class C2DEngineDocker extends C2DEngine {
       expiresAt: Date.now() + duration * 1000,
       duration,
       exposedPorts,
+      ...(requestedHostPorts ? { requestedHostPorts } : {}),
       endpoints: [],
+      secureTls,
       userData, // stored as received (ECIES-encrypted); decrypted transiently at container start
       metadata,
       outputBucketId,
@@ -4798,18 +5076,23 @@ export class C2DEngineDocker extends C2DEngine {
           chainId,
           serviceId,
           token,
-          job.owner
+          job.owner,
+          job.payment.lockTx
         )
       }
       const { previousContainerId } = job
       if (job.containerId || previousContainerId) {
-        // Only a claimed service ever ran — archive what it wrote before its containers go.
-        // A restart that died before switching to the new container (containerId still
-        // empty) left the results in the previous one it was carrying them over from.
+        // Only a claimed service ever ran — archive what it wrote, and save what it logged,
+        // before its containers go. A restart that died before switching to the new
+        // container (containerId still empty) left the results in the previous one it was
+        // carrying them over from.
         if (job.payment.claimTx) {
           const holder = this.docker.getContainer(job.containerId || previousContainerId)
           await holder.stop({ t: 10 }).catch(() => {})
+          await this.saveServiceLogs(job, holder)
           await this.archiveServiceOutputs(job, holder)
+          // Recorded before the containers go: a crash after that would otherwise lose the files.
+          await this.db.updateServiceJob(job)
         }
         if (job.containerId)
           await this.cleanupServiceDocker(
@@ -4837,6 +5120,32 @@ export class C2DEngineDocker extends C2DEngine {
     }
 
     const sod = this.getC2DConfig().connection?.serviceOnDemand
+
+    // Reserve any PINNED host ports BEFORE escrow Locking. Host ports are only otherwise
+    // allocated at CONTINUE (after the lock is claimed), so detecting a pinned-port conflict
+    // there would charge the consumer for a service that can never start. Reserving up front
+    // makes a conflict a no-charge Error. `reservedPinned` is released on every pre-commit
+    // failure (image-failure return + outer catch) and cleared once job.endpoints is committed.
+    const reservedPinned: number[] = []
+    if (job.requestedHostPorts && Object.keys(job.requestedHostPorts).length) {
+      const [rs, re] = sod?.hostPortRange ?? DEFAULT_SERVICE_HOST_PORT_RANGE
+      try {
+        for (const hp of Object.values(job.requestedHostPorts)) {
+          await reserveSpecificHostPort(hp, rs, re)
+          reservedPinned.push(hp)
+        }
+      } catch (e: any) {
+        for (const p of reservedPinned) releaseHostPort(p)
+        job.status = ServiceStatusNumber.Error
+        job.statusText = String(e.message)
+        await this.db.updateServiceJob(job)
+        CORE_LOGGER.warn(
+          `startService ${serviceId} rejected before escrow (pinned port): ${e.message}`
+        )
+        return
+      }
+    }
+
     // Live docker handles, tracked so the catch can tear down a half-created service.
     let network: Dockerode.Network | null = null
     let container: Dockerode.Container | null = null
@@ -4942,13 +5251,16 @@ export class C2DEngineDocker extends C2DEngine {
           chainId,
           serviceId,
           token,
-          job.owner
+          job.owner,
+          job.payment.lockTx
         )
         job.status = job.dockerfile
           ? ServiceStatusNumber.BuildImageFailed
           : ServiceStatusNumber.PullImageFailed
         job.statusText = String(imageError.message)
         await this.db.updateServiceJob(job)
+        // Pre-commit exit (claim never reached, endpoints not built): free any pinned ports.
+        for (const p of reservedPinned) releaseHostPort(p)
         CORE_LOGGER.warn(
           `startService ${serviceId} image step failed (lock refunded): ${imageError.message}`
         )
@@ -4963,14 +5275,16 @@ export class C2DEngineDocker extends C2DEngine {
         job.payment.cost,
         `service-start:${serviceId}`,
         JobType.SERVICE,
-        job.payment.subsidyProviders ?? null
+        job.payment.subsidyProviders ?? null,
+        job.payment.lockTx
       )
       if (!claimTx) {
         job.payment.cancelTx = await this.safeCancelLock(
           chainId,
           serviceId,
           token,
-          job.owner
+          job.owner,
+          job.payment.lockTx
         )
         throw new Error('Escrow claim failed — lock cancelled')
       }
@@ -4978,25 +5292,41 @@ export class C2DEngineDocker extends C2DEngine {
       await this.db.updateServiceJob(job)
 
       // 4. CONTINUE — allocate host ports → network → create + start container → Running.
-      // Sequential allocation with rollback (job.endpoints isn't populated yet, so a mid-way
-      // failure would otherwise strand reserved ports in the in-memory allocatedPorts set).
-      const [rangeStart, rangeEnd] = sod?.hostPortRange ?? [30000, 32767]
+      // Pinned ports were already reserved pre-lock (reservedPinned); auto ports are allocated
+      // here. Sequential allocation with rollback: job.endpoints isn't populated yet, so a
+      // mid-way failure must release BOTH the auto ports allocated here AND the pre-lock pinned
+      // ones — otherwise they leak (the outer catch only releases on !claimTx, and the claim has
+      // already succeeded by this point, so it would never free them).
+      const [rangeStart, rangeEnd] = sod?.hostPortRange ?? DEFAULT_SERVICE_HOST_PORT_RANGE
       const hostPorts: number[] = []
+      const autoAllocated: number[] = []
       try {
-        for (let i = 0; i < job.exposedPorts.length; i++) {
-          hostPorts.push(await allocateHostPort(rangeStart, rangeEnd))
+        for (const cp of job.exposedPorts) {
+          const pinned = job.requestedHostPorts?.[String(cp)]
+          if (pinned !== undefined) {
+            hostPorts.push(pinned)
+          } else {
+            const p = await allocateHostPort(rangeStart, rangeEnd)
+            autoAllocated.push(p)
+            hostPorts.push(p)
+          }
         }
       } catch (e) {
-        for (const port of hostPorts) releaseHostPort(port)
+        for (const port of autoAllocated) releaseHostPort(port)
+        for (const port of reservedPinned) releaseHostPort(port)
+        reservedPinned.length = 0
         throw e
       }
 
-      const nodeHost = sod?.nodeHost ?? 'localhost'
-      job.endpoints = job.exposedPorts.map((cp, i) => ({
-        containerPort: cp,
-        hostPort: hostPorts[i],
-        url: `http://${nodeHost}:${hostPorts[i]}`
-      }))
+      job.endpoints = buildServiceEndpoints(
+        job.exposedPorts,
+        hostPorts,
+        sod?.nodeHost ?? 'localhost',
+        job.secureTls
+      )
+      // Ports are now tracked via job.endpoints; the pre-lock pinned reservations are subsumed
+      // (a later failure follows the claimTx-based keep/release logic in the catch below).
+      reservedPinned.length = 0
 
       network = await this.createServiceNetwork(serviceId)
 
@@ -5011,12 +5341,7 @@ export class C2DEngineDocker extends C2DEngine {
       const cmd = job.dockerCmd?.length ? job.dockerCmd : undefined
       const entrypoint = job.dockerEntrypoint?.length ? job.dockerEntrypoint : undefined
 
-      const PortBindings: Record<string, Array<{ HostPort: string }>> = {}
-      const ExposedPorts: Record<string, Record<string, never>> = {}
-      job.exposedPorts.forEach((cp, i) => {
-        PortBindings[`${cp}/tcp`] = [{ HostPort: String(hostPorts[i]) }]
-        ExposedPorts[`${cp}/tcp`] = {}
-      })
+      const { PortBindings, ExposedPorts } = servicePortBindings(job.endpoints)
 
       const {
         Memory,
@@ -5088,9 +5413,16 @@ export class C2DEngineDocker extends C2DEngine {
           chainId,
           serviceId,
           token,
-          job.owner
+          job.owner,
+          job.payment.lockTx
         )
       }
+      // Pre-lock pinned reservations must be freed on ANY pre-commit failure, independent of
+      // claimTx: they are cleared (reservedPinned.length = 0) the moment job.endpoints is
+      // committed and in the CONTINUE catch, so here they are non-empty ONLY when we failed
+      // before endpoints existed (e.g. updateServiceJob threw right after the claim). Releasing
+      // them unconditionally closes that leak without touching committed endpoints.
+      for (const p of reservedPinned) releaseHostPort(p)
       if (!job.payment.claimTx) {
         // Never paid (lock refunded): the job is not restartable, so free its ports.
         for (const ep of job.endpoints) releaseHostPort(ep.hostPort)
@@ -5111,8 +5443,12 @@ export class C2DEngineDocker extends C2DEngine {
     chainId: number,
     serviceId: string,
     token: string,
-    owner: string
+    owner: string,
+    lockTx?: string
   ): Promise<string> {
+    // A zero-amount lock was never created on-chain (lockTx is the 0xempty sentinel) — there is
+    // no lock to cancel, so skip the RPC entirely.
+    if (isZeroPaymentTx(lockTx)) return ''
     try {
       return (await this.escrow.cancelExpiredLock(chainId, serviceId, token, owner)) ?? ''
     } catch (e: any) {
@@ -5168,6 +5504,57 @@ export class C2DEngineDocker extends C2DEngine {
       await container.remove({ force: true, v: true }).catch(() => {})
     }
     await this.removeServiceNetwork(serviceId, network?.id).catch(() => {})
+  }
+
+  private isTlsEngine(): boolean {
+    const cluster = this.getC2DConfig()
+    if (!cluster?.connection?.socketPath) return false
+    const first = this.getConfig()?.c2dClusters?.find(
+      (c) => c.type === C2DClusterType.DOCKER && c.connection?.socketPath
+    )
+    return first?.hash === cluster.hash
+  }
+
+  // Only the first local engine: Caddy runs on its host and dials container IPs
+  private tlsNodeHost(): string | null {
+    if (!this.caddy) return null
+    return tlsNameFor(this.getC2DConfig().connection.serviceOnDemand?.nodeHost)
+  }
+
+  // Config, not Caddy's state: a short Caddy failure must not drop a stored list
+  public override serviceTlsConfigured(): boolean {
+    return !!this.tlsNodeHost()
+  }
+
+  // Chained: a restart's sync must run after a loop sync that read older state. Reads the DB,
+  // not the loop's list, which skips services with an op in flight (an extend keeps TLS).
+  private syncServiceTls(): Promise<boolean> {
+    const { caddy } = this
+    if (!caddy) return Promise.resolve(true)
+    const cluster = this.getC2DConfig()
+    this.tlsSync = this.tlsSync
+      .then(() =>
+        caddy.sync(
+          this.tlsNodeHost(),
+          () => this.db.getRunningServiceJobs(cluster.hash),
+          cluster.connection.serviceOnDemand
+        )
+      )
+      .catch((e) => {
+        CORE_LOGGER.throttled(
+          `service-tls-sync-${cluster.hash}`,
+          'error',
+          `Service TLS: sync failed: ${e.message}`
+        )
+        return false
+      })
+    return this.tlsSync
+  }
+
+  // Caddy must let go of TLS host ports (except `stillTls`) before anything else publishes them
+  private freeTlsPorts(endpoints: ServiceEndpoint[], stillTls: number[] = []) {
+    const leaving = endpoints.some((ep) => ep.tls && !stillTls.includes(ep.containerPort))
+    return leaving ? this.syncServiceTls() : Promise.resolve(true)
   }
 
   // Removes a service's Docker network by BOTH the persisted id (when set) and the
@@ -5287,6 +5674,7 @@ export class C2DEngineDocker extends C2DEngine {
       this.serviceDiskUnmeasured,
       this.manifestCheckedAt,
       this.readinessWarned,
+      this.downloadProgress,
       this.manifestDirSizes
     ]) {
       for (const serviceId of state?.keys() ?? []) {
@@ -5541,9 +5929,9 @@ export class C2DEngineDocker extends C2DEngine {
    * the only thing that knows when that ends, and this is the node asking it, from outside the
    * container, on the consumer's behalf.
    *
-   * Which request to make is engine-specific and comes from the node's own table
-   * (components/c2d/serviceEngines). An image the node does not recognize is left alone entirely:
-   * `readiness` stays absent, and clients keep treating Running as usable exactly as before.
+   * Which request to make comes from the node's own table (components/c2d/serviceEngines): an
+   * engine-specific one for an image it recognizes, a generic one on the first exposed port for
+   * any other. Only a service that publishes no port is left alone: `readiness` stays absent.
    *
    * Same discipline as the metrics sampler: no lifecycle lease, skipped while a lifecycle op is in
    * flight, persisted through a guarded readiness-ONLY write, and it never throws.
@@ -5567,6 +5955,10 @@ export class C2DEngineDocker extends C2DEngine {
       // starting up" for something that already served and then stopped. readySince is set on the
       // first success and kept through failures, so it is the durable answer.
       const everReady = wasReady || job.readiness?.readySince !== undefined
+      // A generic answer only proves the port is open, not that the model is downloaded.
+      if (everReady && !engine.probe) {
+        await this.sampleUnprobedServiceDownload(job, details)
+      }
       // Hold off until the container has had a moment to bind its port — probing a process that
       // has not called listen() yet only produces noise in the node's own logs.
       const startedAt = Date.parse(details.State?.StartedAt ?? '')
@@ -5579,18 +5971,19 @@ export class C2DEngineDocker extends C2DEngine {
       }
       // The loop ticks every couple of seconds; the probe runs on its own, slower period. Once
       // ready it slows right down — from then on it is a liveness check, not a wait.
+      const isSettled = wasReady || job.readiness?.state === 'unknown'
       const periodMs =
-        (wasReady ? READY_PROBE_PERIOD_SECONDS : PROBE_PERIOD_SECONDS) * 1000
+        (isSettled ? READY_PROBE_PERIOD_SECONDS : PROBE_PERIOD_SECONDS) * 1000
       if (job.readiness?.lastCheckedAt && now - job.readiness.lastCheckedAt < periodMs) {
         return
       }
 
-      const port = engine.probe.port ?? job.exposedPorts[0]
+      const port = engine.probe?.port ?? job.exposedPorts[0]
       if (!port) return
       const containerIps = Object.values(details.NetworkSettings?.Networks ?? {})
         .map((net: any) => net?.IPAddress)
         .filter((ip: string) => !!ip)
-      const candidates = probeCandidates(job, containerIps, port, engine.probe.path)
+      const candidates = probeCandidates(job, containerIps, port, '')
       // The address that answered last time, tried first — but never exclusively: a container
       // restart can change its IP, so a cached candidate that stops connecting falls back to the
       // full list on the same tick.
@@ -5601,7 +5994,7 @@ export class C2DEngineDocker extends C2DEngine {
 
       let result = null
       for (const url of ordered) {
-        const attempt = await runReadinessProbe(url, engine.probe.expectStatus)
+        const attempt = await runServiceProbe(url, engine.probe)
         if (attempt.ok) {
           result = attempt
           this.serviceProbeUrls.set(job.serviceId, url)
@@ -5619,39 +6012,6 @@ export class C2DEngineDocker extends C2DEngine {
       }
       if (!result) return
 
-      const readiness: ServiceReadiness = result.ok
-        ? {
-            state: 'ready',
-            engine: engine.id,
-            readySince: job.readiness?.readySince ?? now,
-            lastCheckedAt: now,
-            consecutiveFailures: 0,
-            httpStatus: result.httpStatus,
-            probedUrl: result.url
-          }
-        : {
-            // Only a service that HAD answered can be "failing"; one that never has is still
-            // warming up, which is the normal state for the first minutes of a model server.
-            state: everReady ? 'failing' : 'waiting',
-            engine: engine.id,
-            readySince: job.readiness?.readySince,
-            lastCheckedAt: now,
-            consecutiveFailures: (job.readiness?.consecutiveFailures ?? 0) + 1,
-            httpStatus: result.httpStatus,
-            lastError: result.error,
-            probedUrl: result.url
-          }
-
-      if (result.ok !== wasReady) {
-        CORE_LOGGER.info(
-          `[readiness] service ${job.serviceId} (${engine.id}): ${
-            job.readiness?.state ?? 'unknown'
-          } -> ${readiness.state} via ${result.url}${
-            result.error ? ` (${result.error})` : ''
-          }`
-        )
-      }
-
       // While the engine is still warming up, sample how far its model download has got. Skipped
       // once the service has EVER been ready: the files are on disk from that point on, so the walk
       // would only re-measure a finished download — including while a ready service is failing,
@@ -5659,10 +6019,59 @@ export class C2DEngineDocker extends C2DEngine {
       const modelDownload = everReady
         ? undefined
         : await this.sampleModelDownload(job, engine)
+      const isDownloadPending =
+        result.ok &&
+        !everReady &&
+        !engine.probe &&
+        this.isGenericDownloadPending(job, modelDownload, now)
+
+      const readiness: ServiceReadiness = isDownloadPending
+        ? {
+            state: 'waiting',
+            engine: engine.id,
+            lastCheckedAt: now,
+            consecutiveFailures: (job.readiness?.consecutiveFailures ?? 0) + 1,
+            httpStatus: result.httpStatus,
+            lastError: 'model download in progress',
+            probedUrl: result.url
+          }
+        : result.ok
+          ? {
+              state: 'ready',
+              engine: engine.id,
+              readySince: job.readiness?.readySince ?? now,
+              lastCheckedAt: now,
+              consecutiveFailures: 0,
+              httpStatus: result.httpStatus,
+              probedUrl: result.url
+            }
+          : {
+              // Only a service that HAD answered can be "failing"; one that never has is still
+              // warming up, which is the normal state for the first minutes of a model server.
+              state: result.inconclusive ? 'unknown' : everReady ? 'failing' : 'waiting',
+              engine: engine.id,
+              readySince: job.readiness?.readySince,
+              lastCheckedAt: now,
+              consecutiveFailures: (job.readiness?.consecutiveFailures ?? 0) + 1,
+              httpStatus: result.httpStatus,
+              lastError: result.error,
+              probedUrl: result.url
+            }
+
+      if (readiness.state !== job.readiness?.state) {
+        CORE_LOGGER.info(
+          `[readiness] service ${job.serviceId} (${engine.id}): ${
+            job.readiness?.state ?? 'none'
+          } -> ${readiness.state} via ${result.url}${
+            readiness.lastError ? ` (${readiness.lastError})` : ''
+          }`
+        )
+      }
 
       // Usually a node that cannot reach its container: tell the operator once per container.
       if (
         readiness.state === 'waiting' &&
+        !isDownloadPending &&
         Number.isFinite(startedAt) &&
         now - startedAt >= READINESS_WARN_AFTER_SECONDS * 1000 &&
         this.readinessWarned.get(job.serviceId) !== job.containerId
@@ -5713,9 +6122,39 @@ export class C2DEngineDocker extends C2DEngine {
   }
 
   /**
-   * Manifest download progress for a service the node cannot probe; no readiness, so Running stays
-   * the signal. With no readiness to end it, sampling is bounded by MANIFEST_DISCOVERY_MS /
-   * MANIFEST_SAMPLING_MS and stops once the listed download is complete.
+   * An open port is all the generic probe sees, so a service whose launch script lists an
+   * unfinished download is not ready yet — unless that download has stopped moving.
+   */
+  private isGenericDownloadPending(
+    job: ServiceJob,
+    download: ServiceModelDownload | undefined,
+    now: number
+  ): boolean {
+    if (!download || isModelDownloadComplete(download)) {
+      return false
+    }
+    const last = this.downloadProgress.get(job.serviceId)
+    if (
+      last?.containerId === job.containerId &&
+      last.downloadedBytes === download.downloadedBytes &&
+      last.filesComplete === download.filesComplete
+    ) {
+      return now - last.at < DOWNLOAD_STALL_SECONDS * 1000
+    }
+    this.downloadProgress.set(job.serviceId, {
+      containerId: job.containerId,
+      downloadedBytes: download.downloadedBytes,
+      filesComplete: download.filesComplete,
+      at: now
+    })
+    return true
+  }
+
+  /**
+   * Manifest download progress for a service with no published port to probe, or a generic one
+   * that has already answered; readiness is left as it is. With no readiness to end it, sampling is
+   * bounded by MANIFEST_DISCOVERY_MS / MANIFEST_SAMPLING_MS and stops once the listed download is
+   * complete.
    */
   private async sampleUnprobedServiceDownload(
     job: ServiceJob,
@@ -6073,10 +6512,9 @@ export class C2DEngineDocker extends C2DEngine {
         SERVICE_LOCK_STALE_MS
       )
     } catch (e: any) {
-      // Fail CLOSED: proceeding without the SQLite lease would disable cross-process
-      // exclusion exactly when it matters most — SQLITE_BUSY-style errors are most
-      // likely precisely when two processes contend. Deferring costs little: every
-      // lifecycle operation writes to the same SQLite file moments later anyway, so it
+      // Fail CLOSED: proceeding without the DB lease would disable cross-process
+      // exclusion exactly when it matters most. Deferring costs little: every
+      // lifecycle operation writes to the same database moments later anyway, so it
       // could not complete with a broken DB regardless. Callers reject with "retry
       // shortly" (handlers) or retry on the next tick (the loop).
       CORE_LOGGER.error(
@@ -6124,9 +6562,10 @@ export class C2DEngineDocker extends C2DEngine {
   }
 
   // Releases both lock layers. Never throws: a failed DB delete only leaves a row that
-  // expires via SERVICE_LOCK_STALE_MS.
+  // expires via SERVICE_LOCK_STALE_MS. The in-memory layer goes last: while the DB release
+  // runs, this engine must not take the same lock again, or the release (which matches
+  // the holder, not one acquisition) could delete the new lock.
   private async releaseServiceLifecycleLock(serviceId: string): Promise<void> {
-    this.serviceOpsInFlight.delete(serviceId)
     try {
       await this.db.releaseServiceLock(serviceId, this.serviceLockHolderId)
       CORE_LOGGER.debug(
@@ -6134,6 +6573,8 @@ export class C2DEngineDocker extends C2DEngine {
       )
     } catch (e: any) {
       CORE_LOGGER.error(`service lock DB release failed for ${serviceId}: ${e.message}`)
+    } finally {
+      this.serviceOpsInFlight.delete(serviceId)
     }
   }
 
@@ -6182,6 +6623,8 @@ export class C2DEngineDocker extends C2DEngine {
     // Only expiry ends the reservation; disk-stopped services remain reserved until now.
     const [stoppedJob] = await this.db.getServiceJob(svc.serviceId, svc.owner)
     if (stoppedJob) {
+      // Not Expired until Caddy frees the TLS ports: the next tick retries
+      if (!(await this.freeTlsPorts(stoppedJob.endpoints ?? []))) return
       delete stoppedJob.terminationReason
       stoppedJob.status = finalStatus
       stoppedJob.statusText = ServiceStatusText[finalStatus]
@@ -6289,7 +6732,10 @@ export class C2DEngineDocker extends C2DEngine {
         await c.stop({ t: 10 }).catch((e) => {
           if (!isBenignDockerError(e)) throw e
         })
+        await this.saveServiceLogs(job, c)
         await this.archiveServiceOutputs(job, c)
+        // Recorded before the container goes, which takes the only other copy with it.
+        await this.db.updateServiceJob(job)
         // v: also drop the anonymous volumes the image declared (e.g. comfyui-boot's
         // VOLUME /root, where it keeps its models): no later container can attach them,
         // so without it every stop/restart leaves that data on node disk forever.
@@ -6342,7 +6788,10 @@ export class C2DEngineDocker extends C2DEngine {
     newUserData?: string,
     newDockerCmd?: string[],
     newDockerEntrypoint?: string[],
-    newMetadata?: DBComputeJobMetadata
+    newMetadata?: DBComputeJobMetadata,
+    newExposedPorts?: number[],
+    newRequestedHostPorts?: Record<string, number>,
+    newSecureTls?: number[]
   ): Promise<ServiceJob | null> {
     // Metadata is independent of the container-param REUSE/RESPEC grouping: validate it up
     // front so a bad request is rejected before any teardown. Applied to the job below.
@@ -6358,6 +6807,12 @@ export class C2DEngineDocker extends C2DEngine {
     // pull/build can take minutes and must not block the HTTP/P2P response. Clients
     // poll SERVICE_GET_STATUS and watch Restarting → … → Running (or Error).
     let job: ServiceJob
+    // Set when a port change is applied below; carries the OUTGOING endpoints so the background
+    // op can release the dropped host ports after teardown. Undefined ⇒ ports unchanged.
+    let portChangeOldEndpoints: ServiceEndpoint[] | undefined
+    // Host ports NEWLY reserved for a port change (excludes ports the service already owned).
+    // Released by the catch below if anything throws before the background op takes over.
+    const portChangeReserved: number[] = []
     try {
       ;[job] = await this.db.getServiceJob(serviceId, owner)
       if (!job) {
@@ -6424,13 +6879,94 @@ export class C2DEngineDocker extends C2DEngine {
       this.serviceDiskCheckedAt?.delete(serviceId)
       this.serviceDiskUnmeasured?.delete(serviceId)
       this.serviceDiskSamples?.delete(serviceId)
+      // Port change (independent of REUSE/RESPEC). Validate + reserve the NEW host ports here,
+      // while the old container is still up, so a conflict throws and leaves the running service
+      // untouched (nothing persisted yet). Reserve in TWO passes so an auto-allocation can never
+      // take a host port that another entry explicitly pins: a single pass in request order would
+      // let allocateHostPort grab (at random) a port that a LATER pinned entry needs, spuriously
+      // rejecting a satisfiable request. Pass 1 reserves every explicit pin; pass 2 then keeps a
+      // still-free CURRENT host port or auto-allocates — both now avoid the pins (which are in
+      // allocatedPorts). A pin on one of this job's own current ports is `ownedBusyOk` (freed at
+      // teardown, re-bound by the new container). Only NEWLY reserved ports go in
+      // portChangeReserved (released on failure); owned ports are never rolled back. Dropped old
+      // host ports are released later, after teardown, by doRestartService.
+      if (newExposedPorts !== undefined) {
+        const sodPorts = this.getC2DConfig().connection?.serviceOnDemand
+        const [rs, re] = sodPorts?.hostPortRange ?? DEFAULT_SERVICE_HOST_PORT_RANGE
+        const nodeHost = sodPorts?.nodeHost ?? 'localhost'
+        const ownHostPorts = new Set(job.endpoints.map((e) => e.hostPort))
+        // Current containerPort → hostPort map, so an unpinned container port that already exists
+        // keeps its host port — unless another entry in THIS request pins it, in which case the
+        // pin wins and the unpinned port moves to a fresh one.
+        const currentByContainer = new Map(
+          job.endpoints.map((e) => [e.containerPort, e.hostPort])
+        )
+        try {
+          const resolvedHost = new Map<number, number>() // containerPort → hostPort
+          const assignedHost = new Set<number>() // host ports claimed within THIS request
+          // Pass 1 — reserve every EXPLICIT pin first.
+          for (const cp of newExposedPorts) {
+            const pin = newRequestedHostPorts?.[String(cp)]
+            if (pin === undefined) continue
+            // Two entries pinning the same host port is already a 400 in validatePortSpecStructure;
+            // this is a defensive backstop for any non-HTTP/P2P caller that skipped it.
+            if (assignedHost.has(pin))
+              throw new HostPortUnavailableError(
+                `host port ${pin} is requested for more than one container port`
+              )
+            const owned = ownHostPorts.has(pin)
+            await reserveSpecificHostPort(pin, rs, re, { ownedBusyOk: owned })
+            if (!owned) portChangeReserved.push(pin)
+            assignedHost.add(pin)
+            resolvedHost.set(cp, pin)
+          }
+          // Pass 2 — unpinned entries: keep the current host port if it is still free (not claimed
+          // by a pin above), else auto-allocate. allocateHostPort skips allocatedPorts (which now
+          // holds every reserved pin), so an auto port never lands on a pinned one.
+          for (const cp of newExposedPorts) {
+            if (resolvedHost.has(cp)) continue
+            const current = currentByContainer.get(cp)
+            let hp: number
+            if (current !== undefined && !assignedHost.has(current)) {
+              hp = current
+              reserveHostPort(hp) // idempotent; keep the service's own port
+            } else {
+              hp = await allocateHostPort(rs, re)
+              portChangeReserved.push(hp)
+            }
+            assignedHost.add(hp)
+            resolvedHost.set(cp, hp)
+          }
+          const newEndpoints = buildServiceEndpoints(
+            newExposedPorts,
+            newExposedPorts.map((cp) => resolvedHost.get(cp) as number),
+            nodeHost,
+            newSecureTls ?? job.secureTls
+          )
+          portChangeOldEndpoints = job.endpoints
+          job.exposedPorts = newExposedPorts
+          if (newRequestedHostPorts && Object.keys(newRequestedHostPorts).length)
+            job.requestedHostPorts = newRequestedHostPorts
+          else delete job.requestedHostPorts
+          job.endpoints = newEndpoints
+        } catch (e) {
+          for (const p of portChangeReserved) releaseHostPort(p)
+          portChangeReserved.length = 0
+          throw e
+        }
+      }
       job.status = ServiceStatusNumber.Restarting
       job.statusText = ServiceStatusText[ServiceStatusNumber.Restarting]
       // Replace the stored metadata only when the request carries a new bag; otherwise the
       // original labels are kept untouched (independent of the container-param REUSE/RESPEC).
       if (newMetadata !== undefined) job.metadata = newMetadata
+      if (newSecureTls !== undefined) job.secureTls = newSecureTls
       await this.db.updateServiceJob(job)
     } catch (e) {
+      // Release any host ports newly reserved for a port change that was never handed to the
+      // background op (e.g. updateServiceJob threw after the port block). Owned/old ports are
+      // NOT in this list, so the still-running service keeps the ports it is using.
+      for (const p of portChangeReserved) releaseHostPort(p)
       await this.releaseServiceLifecycleLock(serviceId)
       throw e
     }
@@ -6445,7 +6981,8 @@ export class C2DEngineDocker extends C2DEngine {
       newAdditionalDockerFiles,
       newUserData,
       newDockerCmd,
-      newDockerEntrypoint
+      newDockerEntrypoint,
+      portChangeOldEndpoints
     ).finally(() => {
       this.serviceOpPromises.delete(op)
       return this.releaseServiceLifecycleLock(serviceId)
@@ -6472,13 +7009,17 @@ export class C2DEngineDocker extends C2DEngine {
     newAdditionalDockerFiles?: Record<string, string>,
     newUserData?: string,
     newDockerCmd?: string[],
-    newDockerEntrypoint?: string[]
+    newDockerEntrypoint?: string[],
+    // When a port change was applied, the OUTGOING endpoints — released here after teardown.
+    oldEndpoints?: ServiceEndpoint[]
   ): Promise<ServiceJob | null> {
     const { serviceId } = job
 
     // Re-reserve the job's host ports in the in-memory allocator after node restart:
     // stopped-like services retain their endpoints, so concurrent starts must not reuse
-    // ports this restart will re-bind. Already reserved ports make these adds no-ops.
+    // ports this restart will re-bind. On a port change job.endpoints already holds the NEW
+    // (pre-reserved) endpoints, so these adds are no-ops. Already reserved ports make these
+    // adds no-ops.
     for (const ep of job.endpoints) reserveHostPort(ep.hostPort)
 
     await this.logServiceDockerState(`restart ${serviceId}: before teardown`, serviceId)
@@ -6493,48 +7034,71 @@ export class C2DEngineDocker extends C2DEngine {
     // new one (step 8). A stopped container is not an endpoint of the network, so removing
     // the network below leaves it alone. With a bucket the results are in the bucket already.
     let previous: Dockerode.Container | null = null
-    if (job.containerId) {
-      CORE_LOGGER.debug(`restart ${serviceId}: stopping old container ${job.containerId}`)
-      // Final snapshot of the outgoing container before it is torn down (best-effort).
-      await this.captureFinalServiceSnapshot(job)
-      const c = this.docker.getContainer(job.containerId)
-      // Already stopped (304) or already gone (404) counts as stopped.
-      let stopped = true
-      await c.stop({ t: 10 }).catch((e) => {
-        if (!isBenignDockerError(e)) stopped = false
-        logDockerCleanupError(e, `restart ${serviceId}: old container stop: ${e.message}`)
-      })
-      if (job.outputBucketId) {
-        await c.remove({ force: true, v: true }).catch((e) => {
-          logDockerCleanupError(
-            e,
-            `restart ${serviceId}: old container remove: ${e.message}`
-          )
-        })
-      } else if (!stopped) {
-        // It can't be kept for the carry-over: it may still be running, and
-        // removeServiceNetwork below force-removes a container still attached to the
-        // network, folder and all. Archive the folder now instead; the new container
-        // starts with an empty one.
-        CORE_LOGGER.error(
-          `restart ${serviceId}: could not stop old container ${job.containerId} — archiving ${SERVICE_OUTPUTS_PATH} instead of carrying it over`
+    try {
+      if (job.containerId) {
+        CORE_LOGGER.debug(
+          `restart ${serviceId}: stopping old container ${job.containerId}`
         )
-        await this.archiveServiceOutputs(job, c)
-        await c.remove({ force: true, v: true }).catch((e) => {
+        // Final snapshot of the outgoing container before it is torn down (best-effort).
+        await this.captureFinalServiceSnapshot(job)
+        const c = this.docker.getContainer(job.containerId)
+        // Already stopped (304) or already gone (404) counts as stopped.
+        let stopped = true
+        await c.stop({ t: 10 }).catch((e) => {
+          if (!isBenignDockerError(e)) stopped = false
           logDockerCleanupError(
             e,
-            `restart ${serviceId}: old container remove: ${e.message}`
+            `restart ${serviceId}: old container stop: ${e.message}`
           )
         })
-      } else {
-        previous = c
-        job.previousContainerId = job.containerId
+        // Saved here rather than in each branch below: every branch ends with this container
+        // removed, and the new one starts with an empty log. Recorded before any branch removes it.
+        await this.saveServiceLogs(job, c)
+        await this.db.updateServiceJob(job)
+        if (job.outputBucketId) {
+          await c.remove({ force: true, v: true }).catch((e) => {
+            logDockerCleanupError(
+              e,
+              `restart ${serviceId}: old container remove: ${e.message}`
+            )
+          })
+        } else if (!stopped) {
+          // It can't be kept for the carry-over: it may still be running, and
+          // removeServiceNetwork below force-removes a container still attached to the
+          // network, folder and all. Archive the folder now instead; the new container
+          // starts with an empty one.
+          CORE_LOGGER.error(
+            `restart ${serviceId}: could not stop old container ${job.containerId} — archiving ${SERVICE_OUTPUTS_PATH} instead of carrying it over`
+          )
+          await this.archiveServiceOutputs(job, c)
+          await c.remove({ force: true, v: true }).catch((e) => {
+            logDockerCleanupError(
+              e,
+              `restart ${serviceId}: old container remove: ${e.message}`
+            )
+          })
+        } else {
+          previous = c
+          job.previousContainerId = job.containerId
+        }
+      }
+      await this.removeServiceNetwork(serviceId, job.networkId).catch((e) => {
+        CORE_LOGGER.error(`restart ${serviceId}: old network removal: ${e.message}`)
+      })
+      await this.logServiceDockerState(`restart ${serviceId}: after teardown`, serviceId)
+    } finally {
+      // Port change: release the dropped host ports — those on the OUTGOING endpoints the new
+      // endpoints no longer use. In a `finally` so an unguarded teardown throw (e.g.
+      // captureFinalServiceSnapshot / archiveServiceOutputs) can't strand them in the in-memory
+      // allocatedPorts set. releaseHostPort is a pure Set.delete, so it is safe regardless of
+      // whether the OS has freed the port yet (a concurrent allocateHostPort still checks
+      // isPortFree before reusing it). The NEW ports stay reserved (re-reserved at the top).
+      if (oldEndpoints) {
+        const keep = new Set(job.endpoints.map((e) => e.hostPort))
+        for (const ep of oldEndpoints)
+          if (!keep.has(ep.hostPort)) releaseHostPort(ep.hostPort)
       }
     }
-    await this.removeServiceNetwork(serviceId, job.networkId).catch((e) => {
-      CORE_LOGGER.error(`restart ${serviceId}: old network removal: ${e.message}`)
-    })
-    await this.logServiceDockerState(`restart ${serviceId}: after teardown`, serviceId)
 
     job.containerId = ''
     job.networkId = ''
@@ -6565,12 +7129,16 @@ export class C2DEngineDocker extends C2DEngine {
     // field initializers, which is how the unit tests construct one.)
     this.serviceProbeUrls?.delete(serviceId)
     await this.db.updateServiceJob(job)
-
     // Live Docker handles for the newly-created container/network, tracked so the
     // catch block can tear them down on failure (otherwise the network leaks).
     let network: Dockerode.Network | null = null
     let container: Dockerode.Container | null = null
     try {
+      const tlsFreed = oldEndpoints
+        ? await this.freeTlsPorts(oldEndpoints)
+        : await this.freeTlsPorts(job.endpoints, job.secureTls)
+      if (!tlsFreed)
+        throw new Error('Caddy did not release the TLS ports; try again later')
       const sod = this.getC2DConfig().connection?.serviceOnDemand
 
       // Atomic restart. An image spec on the request (RESPEC mode) rebuilds the whole
@@ -6641,13 +7209,14 @@ export class C2DEngineDocker extends C2DEngine {
       const cmd = effDockerCmd?.length ? effDockerCmd : undefined
       const entrypoint = effDockerEntrypoint?.length ? effDockerEntrypoint : undefined
 
-      // 5. Rebuild port bindings — reuse already-allocated host ports
-      const PortBindings: Record<string, Array<{ HostPort: string }>> = {}
-      const ExposedPorts: Record<string, Record<string, never>> = {}
-      job.endpoints.forEach((ep) => {
-        PortBindings[`${ep.containerPort}/tcp`] = [{ HostPort: String(ep.hostPort) }]
-        ExposedPorts[`${ep.containerPort}/tcp`] = {}
-      })
+      // 5. Rebuild endpoints + port bindings — same host ports
+      job.endpoints = buildServiceEndpoints(
+        job.endpoints.map((ep) => ep.containerPort),
+        job.endpoints.map((ep) => ep.hostPort),
+        sod?.nodeHost ?? 'localhost',
+        job.secureTls
+      )
+      const { PortBindings, ExposedPorts } = servicePortBindings(job.endpoints)
 
       // 6. New per-service network
       network = await this.createServiceNetwork(serviceId)
@@ -6724,6 +7293,12 @@ export class C2DEngineDocker extends C2DEngine {
         })
         previous = null
         delete job.previousContainerId
+      } else {
+        // Recorded before it starts, as the branch above does: once running it logs, and a crash
+        // before step 9 would leave orphan recovery without the id it needs to save that log
+        // before removing the container.
+        job.containerId = container.id
+        await this.db.updateServiceJob(job)
       }
 
       await container.start()
@@ -6771,7 +7346,7 @@ export class C2DEngineDocker extends C2DEngine {
         delete job.previousContainerId
       }
       await this.cleanupServiceDocker(container, network, serviceId)
-      // Set once the carry-over switched to the new container, which is gone now too.
+      // Set once the new container was recorded (before it started), and it is gone now too.
       job.containerId = ''
       // Ports deliberately stay reserved: the consumer paid until expiresAt and may
       // restart again — the expiry sweep releases them when the window elapses.
@@ -6796,29 +7371,60 @@ export class C2DEngineDocker extends C2DEngine {
     owner: string,
     since?: number
   ): Promise<NodeJS.ReadableStream | null> {
-    const [job] = await this.db.getServiceJob(serviceId, owner)
+    let [job] = await this.db.getServiceJob(serviceId, owner)
     if (!job) return null
+    // The live log wins while a container exists (Running, Error before teardown, or Stopping
+    // until the teardown removes it): it holds everything that container logged and keeps
+    // following it, while the saved files only cover containers already removed.
     if (
-      job.status !== ServiceStatusNumber.Running &&
-      job.status !== ServiceStatusNumber.Error
+      job.containerId &&
+      (job.status === ServiceStatusNumber.Running ||
+        job.status === ServiceStatusNumber.Error ||
+        job.status === ServiceStatusNumber.Stopping)
     ) {
-      return null
+      try {
+        const container = this.docker.getContainer(job.containerId)
+        await container.inspect() // throws if the container no longer exists
+        return (await container.logs({
+          stdout: true,
+          stderr: true,
+          follow: true,
+          ...(since !== undefined ? { since } : {})
+        })) as unknown as NodeJS.ReadableStream
+      } catch (e: any) {
+        // Only a 404 (container gone) falls back to the saved logs. Anything else is a Docker
+        // failure: answering it with older saved logs, or with "no logs", would hide it. The
+        // details stay in the node's log rather than going to the client.
+        if (e?.statusCode !== 404) {
+          CORE_LOGGER.error(
+            `getServiceStreamableLogs failed for ${serviceId}: ${e?.message ?? e}`
+          )
+          throw new Error(`Could not read the logs of service ${serviceId}`)
+        }
+        // A teardown can save the container's log and remove it after the job was read above,
+        // so the job is read again for the file it recorded.
+        const [fresh] = await this.db.getServiceJob(serviceId, owner)
+        if (fresh) job = fresh
+      }
     }
-    try {
-      const container = this.docker.getContainer(job.containerId)
-      await container.inspect() // throws if the container no longer exists
-      return (await container.logs({
-        stdout: true,
-        stderr: true,
-        follow: true,
-        ...(since !== undefined ? { since } : {})
-      })) as unknown as NodeJS.ReadableStream
-    } catch (e: any) {
-      CORE_LOGGER.error(
-        `getServiceStreamableLogs failed for ${serviceId}: ${e?.message ?? e}`
-      )
-      return null
-    }
+    return this.openSavedServiceLogs(job, since)
+  }
+
+  // Sorted by index so the log reads in the order the containers ran. A file missing on disk is
+  // skipped rather than failing the stream: if a cleanup deleted the folder but could not persist
+  // the job, logArchives still lists it. savedServiceLogsStream skips one deleted after this check
+  // the same way.
+  private openSavedServiceLogs(
+    job: ServiceJob,
+    since?: number
+  ): NodeJS.ReadableStream | null {
+    const folder = this.getServiceOutputsFolder(job.serviceId)
+    const files = [...(job.logArchives ?? [])]
+      .sort((a, b) => a.index - b.index)
+      .map((a) => path.join(folder, a.filename))
+      .filter((file) => existsSync(file))
+    if (!files.length) return null
+    return savedServiceLogsStream(files, since)
   }
 
   public override async getServiceResult(
@@ -6912,29 +7518,34 @@ export class C2DEngineDocker extends C2DEngine {
       now - shortest * 1000,
       this.getC2DConfig().hash
     )
+    // Either kind of file keeps a service a candidate: both live in the service's folder, which
+    // is deleted as a whole.
+    const holdsFiles = (job?: ServiceJob) =>
+      !!(job?.outputArchives?.length || job?.logArchives?.length)
     let cleaned = 0
     for (const candidate of candidates) {
-      if (!candidate.outputArchives?.length) continue
+      if (!holdsFiles(candidate)) continue
       const expiry = storageExpiry.get(candidate.environment) ?? defaultStorageExpiry
       if (now < candidate.expiresAt + expiry * 1000) continue
       try {
         await this.runExclusive(candidate.serviceId, async () => {
           const [job] = await this.db.getServiceJob(candidate.serviceId, candidate.owner)
-          if (!job?.outputArchives?.length) return
+          if (!holdsFiles(job)) return
           rmSync(this.getServiceOutputsFolder(job.serviceId), {
             recursive: true,
             force: true
           })
           job.outputArchives = []
+          job.logArchives = []
           await this.db.updateServiceJob(job)
           cleaned++
           CORE_LOGGER.info(
-            `service ${job.serviceId}: output archives deleted (storage expiry elapsed)`
+            `service ${job.serviceId}: output archives and saved logs deleted (storage expiry elapsed)`
           )
         })
       } catch (e: any) {
         CORE_LOGGER.error(
-          `service ${candidate.serviceId}: failed to delete output archives: ${e.message} — retrying next run`
+          `service ${candidate.serviceId}: failed to delete output archives and saved logs: ${e.message} — retrying next run`
         )
       }
     }
