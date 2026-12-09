@@ -28,7 +28,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: '26.12.1'
+          node-version: '26.13.1'
       - name: Cache node_modules
         uses: actions/cache@v6
         env:
@@ -55,7 +55,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        node: ['26.12.1']
+        node: ['26.13.1']
 
     steps:
       - uses: actions/checkout@v7
@@ -126,7 +126,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: '26.12.1'
+          node-version: '26.13.1'
       - name: Cache node_modules
         uses: actions/cache@v6
         env:
@@ -196,7 +196,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: '26.12.1'
+          node-version: '26.13.1'
       - name: Cache node_modules
         uses: actions/cache@v6
         env:
@@ -303,7 +303,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '26.12.1'
+          node-version: '26.13.1'
 
       - name: Cache node_modules
         uses: actions/cache@v6

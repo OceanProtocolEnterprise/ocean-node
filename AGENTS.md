@@ -6,16 +6,16 @@ working with code in this repository.
 Ocean Node is the all-in-one backend for the Ocean Protocol stack. A single Node process
 replaces three legacy components: **Provider** (data access / encryption / compute),
 **Aquarius** (metadata cache) and the **subgraph** (on-chain event indexing). It is a
-TypeScript ESM project (Node >= 24, pinned to 26.12.1) that exposes an HTTP API and a
+TypeScript ESM project (Node >= 24, pinned to 26.13.1) that exposes an HTTP API and a
 libp2p P2P interface, both of which dispatch to the same set of command handlers.
 
 ---
 
 ## 1. Environment & tooling prerequisites
 
-- **Node.js >= 24 is required; 26.12.1 is the pinned runtime.** `package.json` `engines`
+- **Node.js >= 24 is required; 26.13.1 is the pinned runtime.** `package.json` `engines`
   requires `>=24` (Node 22 is no longer supported). `.nvmrc`, both `Dockerfile` stages
-  (`node:26.12.1-trixie-slim`) and CI (`.github/workflows/ci.yml`) all pin `26.12.1`; keep
+  (`node:26.13.1-trixie-slim`) and CI (`.github/workflows/ci.yml`) all pin `26.13.1`; keep
   them in lockstep when bumping. The Dockerfile also pins each base image by digest, so a
   bump means updating the `sha256:` alongside the tag — resolve it with
   `docker buildx imagetools inspect node:<version>-trixie-slim`, not from the tag alone.
@@ -363,7 +363,7 @@ Handler source is grouped under `src/components/core/`:
 ## 5. Docker & deployment
 
 Multi-stage `Dockerfile` (builder + runner), both stages on
-`node:26.12.1-trixie-slim` pinned by digest. The runner ships only
+`node:26.13.1-trixie-slim` pinned by digest. The runner ships only
 `dist/`, `node_modules`, `hfpatch/` (the `sitecustomize.py` the node copies
 into services — see `docs/services.md`) and `config.json` (`.dockerignore` excludes all of
 `docs/`) — no service templates. It exposes P2P ports `9000-9003,9005` and

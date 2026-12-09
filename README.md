@@ -118,7 +118,7 @@ own stdout copy in `~/.pm2/logs` with no size cap unless `pm2-logrotate` is inst
 
 - **Node.js**: use the version pinned in [`.nvmrc`](.nvmrc) (run `nvm use`). The effective
   supported runtime is **Node 24+** (`package.json` `engines`), and the `.nvmrc`/Dockerfile
-  pin the exact tested version (currently 26.12.1).
+  pin the exact tested version (currently 26.13.1).
 - **Docker + Docker Compose** (for C2D, and for PostgreSQL or Elasticsearch if you select one
   of them; SQLite needs no container).
 
