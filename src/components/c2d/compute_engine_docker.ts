@@ -7835,12 +7835,11 @@ export class C2DEngineDocker extends C2DEngine {
     const folderToTar = jobFolderPath + '/data'
     const destination = jobFolderPath + '/tarData/upload.tar.gz'
     try {
-      tar.create(
+      tar.createSync(
         {
           gzip: true,
           file: destination,
-          sync: true,
-          C: folderToTar
+          cwd: folderToTar
         },
         ['./']
       )
