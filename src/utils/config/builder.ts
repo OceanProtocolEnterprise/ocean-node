@@ -1,8 +1,9 @@
-import type { OceanNodeConfig } from '../../@types/OceanNode.js'
+import type { OceanNodeConfig, OceanNodeDBConfig } from '../../@types/OceanNode.js'
 import type { C2DClusterInfo, C2DDockerConfig } from '../../@types/C2D/C2D.js'
 import type { RPCS } from '../../@types/blockchain.js'
 import type { FeeTokens } from '../../@types/Fees.js'
 import { C2DClusterType } from '../../@types/C2D/C2D.js'
+import { DEFAULT_SERVICE_HOST_PORT_RANGE } from '../../@types/C2D/ServiceOnDemand.js'
 // import { privateKeyFromRaw } from '@libp2p/crypto/keys'
 // import { peerIdFromPrivateKey } from '@libp2p/peer-id'
 // import { Wallet } from 'ethers'
@@ -16,6 +17,7 @@ import {
   OCEAN_ARTIFACTS_ADDRESSES_PER_CHAIN
 } from '../address.js'
 import { create256Hash } from '../crypt.js'
+import { dbConfigurationProblem } from '../database.js'
 import { CONFIG_LOGGER } from '../logging/common.js'
 import { redactUrls, safeStringify } from '../logging/redact.js'
 import { OceanNodeConfigSchema } from './schemas.js'
@@ -27,6 +29,19 @@ import { fileURLToPath } from 'url'
 import lodash from 'lodash'
 
 let previousConfiguration: OceanNodeConfig = null
+
+// SQLite keeps its files in the node folder, so connection values have no effect on it
+function withoutUnusedConnection(dbConfig: OceanNodeDBConfig): OceanNodeDBConfig {
+  if (dbConfig.dbType !== 'sqlite') {
+    return dbConfig
+  }
+  if (dbConfig.url) {
+    CONFIG_LOGGER.warn(
+      'DB_URL is ignored: DB_TYPE is sqlite. Set DB_TYPE to postgresql or elasticsearch to use it'
+    )
+  }
+  return { dbType: 'sqlite' }
+}
 
 function mapEnvToConfig(
   env: NodeJS.ProcessEnv,
@@ -56,19 +71,27 @@ function preprocessConfigData(data: any): void {
     delete data.INTERFACES
   }
 
-  // Transform DB_* env vars to dbConfig
-  if (data.DB_URL) {
-    data.dbConfig = {
+  // Transform DB_* env vars to dbConfig. Only the variables that are set override the
+  // config file, so a file can hold the URL and the environment only the password.
+  const dbOverrides = lodash.omitBy(
+    {
+      dbType: data.DB_TYPE,
       url: data.DB_URL,
       username: data.DB_USERNAME,
-      password: data.DB_PASSWORD,
-      dbType: data.DB_TYPE || 'elasticsearch'
-    }
-    delete data.DB_URL
-    delete data.DB_USERNAME
-    delete data.DB_PASSWORD
-    delete data.DB_TYPE
+      password: data.DB_PASSWORD
+    },
+    // an empty value (`DB_TYPE=${DB_TYPE}` in a compose file) is not a setting
+    (value) => value === undefined || value === ''
+  )
+  // a `dbConfig` in the file that is not an object fails the validation
+  if (data.dbConfig === undefined || lodash.isPlainObject(data.dbConfig)) {
+    // no default and no guess from DB_URL: with no DB_TYPE the validation fails
+    data.dbConfig = { ...data.dbConfig, ...dbOverrides }
   }
+  delete data.DB_TYPE
+  delete data.DB_URL
+  delete data.DB_USERNAME
+  delete data.DB_PASSWORD
 
   // Transform FEE_* env vars to feeStrategy
   if (data.FEE_AMOUNT && data.FEE_TOKENS) {
@@ -121,9 +144,45 @@ export function getDefaultFeeTokens(supportedNetworks?: RPCS): FeeTokens[] {
   return nodeFeesTokens
 }
 
+// Host-port reservations for Service-on-Demand live in ONE process-wide pool keyed by bare port
+// number (see allocatedPorts in components/core/service/utils.ts). Two service-enabled docker
+// daemons whose hostPortRanges overlap therefore interfere: a reservation on one blocks the same
+// number on the other, and the per-daemon `usedHostPorts` snapshot that getComputeEnvironments
+// advertises would include the other daemon's ports. So a per-daemon pool only holds when the
+// ranges are DISJOINT. Enforce that here: refuse to boot on overlap rather than run with silent
+// cross-daemon conflicts. Two daemons that both omit hostPortRange share the default range and so
+// overlap. Non-service-enabled daemons reserve no host ports and are ignored.
+export function assertNoOverlappingServiceHostPortRanges(
+  dockerComputeEnvironments: C2DDockerConfig[]
+): void {
+  if (!dockerComputeEnvironments) return
+  const ranges: { idx: number; range: [number, number] }[] = []
+  dockerComputeEnvironments.forEach((daemon, idx) => {
+    const sod = daemon?.serviceOnDemand
+    if (!sod?.enabled) return
+    ranges.push({ idx, range: sod.hostPortRange ?? DEFAULT_SERVICE_HOST_PORT_RANGE })
+  })
+  for (let i = 0; i < ranges.length; i++)
+    for (let j = i + 1; j < ranges.length; j++) {
+      const a = ranges[i]
+      const b = ranges[j]
+      // Inclusive ranges overlap iff each starts at or before the other ends.
+      if (a.range[0] <= b.range[1] && b.range[0] <= a.range[1])
+        throw new Error(
+          `Service-on-Demand hostPortRange overlap between docker compute environments ` +
+            `#${a.idx} [${a.range[0]}, ${a.range[1]}] and #${b.idx} [${b.range[0]}, ${b.range[1]}]. ` +
+            `Host-port reservations share one process-wide pool, so overlapping ranges cause ` +
+            `cross-daemon conflicts and an inaccurate usedHostPorts snapshot. Give each ` +
+            `service-enabled daemon a disjoint hostPortRange (two daemons that both omit it share ` +
+            `the default [${DEFAULT_SERVICE_HOST_PORT_RANGE[0]}, ${DEFAULT_SERVICE_HOST_PORT_RANGE[1]}]).`
+        )
+    }
+}
+
 export function buildC2DClusters(
   dockerComputeEnvironments: C2DDockerConfig[]
 ): C2DClusterInfo[] {
+  assertNoOverlappingServiceHostPortRanges(dockerComputeEnvironments)
   const clusters: C2DClusterInfo[] = []
   let count = 0
   if (process.env.OPERATOR_SERVICE_URL) {
@@ -240,6 +299,12 @@ export function buildMergedConfig(): OceanNodeConfig {
   }
 
   const config = parsed.data as any
+  const dbProblem = dbConfigurationProblem(config.dbConfig)
+  if (dbProblem) {
+    CONFIG_LOGGER.error(dbProblem)
+    throw new Error('Configuration validation failed')
+  }
+  config.dbConfig = withoutUnusedConnection(config.dbConfig)
 
   // PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING overrides persistentStorage.allowBucketSharing.
   // Applied after parsing because PERSISTENT_STORAGE may still be a JSON string before it.

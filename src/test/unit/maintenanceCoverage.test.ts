@@ -227,7 +227,7 @@ describe('Maintenance mode - QA coverage gaps', () => {
     )
     envOverrides = await setupEnvironment(TEST_ENV_CONFIG_FILE, envOverrides)
     config = await getConfiguration(true)
-    db = await Database.init({ url: 'http://localhost:9999', dbType: 'none' } as any)
+    db = await Database.init(config.dbConfig)
     keyManager = new KeyManager(config)
     blockchainRegistry = new BlockchainRegistry(keyManager, config)
     oceanNode = buildNode()
@@ -317,6 +317,88 @@ describe('Maintenance mode - QA coverage gaps', () => {
       const parsed = JSON.parse(res.chunks.join(''))
       expect(parsed.code).to.equal(MAINTENANCE_MODE_CODE)
       expect(parsed.error).to.be.a('string')
+    })
+
+    it('forwards a 206 partial binary body byte-for-byte (non-UTF-8, non-octet-stream Content-Type)', async () => {
+      // Regression: the relay used to decode each chunk as UTF-8 unless the Content-Type
+      // header (looked up lowercase) was exactly application/octet-stream. A resumed
+      // download comes back as 206 with the upstream Content-Type forwarded verbatim
+      // (original casing, arbitrary media type), so binary bytes were silently corrupted.
+      // The relay must now forward raw bytes regardless of Content-Type. This payload is
+      // crafted to defeat BOTH old failure modes at once: capitalised `Content-Type` and a
+      // non-octet-stream type, carrying bytes that are invalid UTF-8.
+      const payload = Buffer.from([
+        0x50,
+        0x4b,
+        0x03,
+        0x04, // ZIP magic "PK\x03\x04"
+        0xff,
+        0xfe,
+        0x00,
+        0x80,
+        0x81,
+        0xfd // invalid-UTF-8 bytes: a UTF-8 round-trip would replace these with U+FFFD
+      ])
+      const remoteResp = {
+        status: {
+          httpStatus: 206,
+          headers: {
+            'Content-Type': 'application/zip',
+            'Content-Range': 'bytes 10-19/20'
+          }
+        },
+        stream: Readable.from([payload])
+      }
+      const fakeOceanNode: any = {
+        hasP2PInterface: () => true,
+        getP2PNode: () => ({
+          isTargetPeerSelf: () => false,
+          sendTo: () => Promise.resolve(remoteResp)
+        })
+      }
+      const req: any = {
+        body: { command: PROTOCOL_COMMANDS.COMPUTE_GET_RESULT, node: 'RemotePeerId' },
+        oceanNode: fakeOceanNode,
+        headers: {},
+        caller: '127.0.0.1'
+      }
+      // Collect raw bytes: the shared fakeRes() does d.toString(), which would itself
+      // corrupt the binary payload and mask a regression.
+      const received: Buffer[] = []
+      const res: any = {
+        statusCode: 0,
+        headers: {} as any,
+        status(c: number) {
+          this.statusCode = c
+          return this
+        },
+        header(h: any) {
+          Object.assign(this.headers, h)
+          return this
+        },
+        write(d: any) {
+          received.push(Buffer.from(d))
+          return true
+        },
+        send() {
+          return this
+        },
+        on: () => res,
+        end() {
+          return this
+        },
+        destroy() {
+          return this
+        }
+      }
+
+      await routeHandler(directCommandRoute, 'post', '/directCommand')(req, res)
+
+      expect(res.statusCode).to.equal(206)
+      expect(res.headers['Content-Range']).to.equal('bytes 10-19/20')
+      const body = Buffer.concat(received)
+      expect(body.length).to.equal(payload.length)
+      expect(Buffer.compare(body, payload)).to.equal(0)
     })
   })
 
@@ -425,7 +507,7 @@ describe('Maintenance mode - QA coverage gaps', () => {
 
     it('flag absent from DB -> loads OFF (fail-open)', async () => {
       await oceanNode.setMaintenanceMode(true)
-      sinon.stub(db.sqliteConfig, 'retrieveValue').resolves({ value: null } as any)
+      sinon.stub(db.config, 'retrieveValue').resolves({ value: null } as any)
       await oceanNode.loadMaintenanceMode()
       expect(oceanNode.isInMaintenance()).to.equal(false)
     })
@@ -434,14 +516,14 @@ describe('Maintenance mode - QA coverage gaps', () => {
       await oceanNode.setMaintenanceMode(false)
       // retrieveValue returns null (not { value: null }) on a DB error -- distinct from a
       // confirmed-absent key. A failed read must NOT silently resume accepting work.
-      sinon.stub(db.sqliteConfig, 'retrieveValue').resolves(null as any)
+      sinon.stub(db.config, 'retrieveValue').resolves(null as any)
       await oceanNode.loadMaintenanceMode()
       expect(oceanNode.isInMaintenance()).to.equal(true)
     })
 
-    it('no sqliteConfig: toggle works in-memory only and does not throw', async () => {
-      const real = db.sqliteConfig
-      ;(db as any).sqliteConfig = undefined
+    it('no config DB: toggle works in-memory only and does not throw', async () => {
+      const real = db.config
+      ;(db as any).config = undefined
       try {
         await oceanNode.setMaintenanceMode(true)
         expect(oceanNode.isInMaintenance()).to.equal(true)
@@ -449,7 +531,7 @@ describe('Maintenance mode - QA coverage gaps', () => {
         await oceanNode.loadMaintenanceMode()
         expect(oceanNode.isInMaintenance()).to.equal(true)
       } finally {
-        ;(db as any).sqliteConfig = real
+        ;(db as any).config = real
       }
     })
 
@@ -461,13 +543,13 @@ describe('Maintenance mode - QA coverage gaps', () => {
         oceanNode.setMaintenanceMode(false),
         oceanNode.setMaintenanceMode(true)
       ])
-      const stored = await db.sqliteConfig.retrieveValue(MAINTENANCE_MODE_CONFIG_KEY)
+      const stored = await db.config.retrieveValue(MAINTENANCE_MODE_CONFIG_KEY)
       expect(oceanNode.isInMaintenance()).to.equal(stored.value === 'true')
       expect(oceanNode.isInMaintenance()).to.equal(true) // last call wins
     })
 
     it('a failed write does not poison the lock chain (next toggle still works)', async () => {
-      const stub = sinon.stub(db.sqliteConfig, 'createOrUpdateConfig').resolves(null)
+      const stub = sinon.stub(db.config, 'createOrUpdateConfig').resolves(null)
       let threw = false
       try {
         await oceanNode.setMaintenanceMode(true)
@@ -539,15 +621,15 @@ describe('Maintenance mode - QA coverage gaps', () => {
       expect(oceanNode.isInMaintenance()).to.equal(true)
     })
 
-    it('env true with no sqliteConfig still boots into drain (process-only)', async () => {
-      const real = db.sqliteConfig
-      ;(db as any).sqliteConfig = undefined
+    it('env true with no config DB still boots into drain (process-only)', async () => {
+      const real = db.config
+      ;(db as any).config = undefined
       try {
         setEnv('true')
         await oceanNode.loadMaintenanceMode()
         expect(oceanNode.isInMaintenance()).to.equal(true)
       } finally {
-        ;(db as any).sqliteConfig = real
+        ;(db as any).config = real
       }
     })
 

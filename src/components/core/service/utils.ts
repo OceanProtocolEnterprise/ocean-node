@@ -1,5 +1,7 @@
 import net from 'net'
 import type { ServiceJob } from '../../../@types/C2D/ServiceOnDemand.js'
+import type { ServicePortRequest } from '../../../@types/commands.js'
+import { CORE_LOGGER } from '../../../utils/logging/common.js'
 import { EncryptMethod } from '../../../@types/fileObject.js'
 import type { KeyManager } from '../../KeyManager/index.js'
 import type { C2DDatabase } from '../../database/C2DDatabase.js'
@@ -74,7 +76,7 @@ export function toPublicServiceJob(
 // Listing-grade sanitization for SERVICE_LIST, which is NOT owner-scoped: on top of the
 // always-stripped userData (the encrypted env blob), it removes everything that reveals
 // HOW a service is configured — CMD/ENTRYPOINT overrides and any inline Dockerfile — and
-// what it produced (its output archives), keeping identity, status, resources, endpoints, payment metadata and the owner's
+// what it produced (its output archives and saved logs), keeping identity, status, resources, endpoints, payment metadata and the owner's
 // arbitrary `metadata` labels. `metadata` is returned in both this node-wide list and the
 // owner-scoped SERVICE_GET_STATUS.
 export function toListedServiceJob(
@@ -88,6 +90,7 @@ export function toListedServiceJob(
   | 'dockerfile'
   | 'additionalDockerFiles'
   | 'outputArchives'
+  | 'logArchives'
   | 'previousContainerId'
 > | null {
   if (!job) return null
@@ -99,6 +102,7 @@ export function toListedServiceJob(
     dockerfile,
     additionalDockerFiles,
     outputArchives,
+    logArchives,
     previousContainerId,
     terminationReason,
     readiness,
@@ -160,12 +164,29 @@ export function parseSinceParam(since?: string): number | undefined {
 // Port allocation — in-memory set seeded from DB on engine restart
 const allocatedPorts = new Set<number>()
 
-export async function seedAllocatedPorts(
-  db: C2DDatabase,
-  clusterHash: string
-): Promise<void> {
-  const jobs = await db.getRunningServiceJobs(clusterHash)
-  for (const job of jobs) for (const ep of job.endpoints) allocatedPorts.add(ep.hostPort)
+// Re-seed the in-memory reservation set from persisted jobs after a (re)start. Intentionally
+// HOST-WIDE (every cluster, not one daemon's hash): a paid service's host-port reservation must
+// survive a restart for its whole paid window, INCLUDING when the owning daemon was removed from
+// config. Such an orphaned service keeps a DB record but has no engine to re-seed its port, so a
+// per-cluster seed would leave its port unprotected and another daemon whose range now covers it
+// could reserve it mid-window.
+//
+// A reservation is held until the job is FINALIZED (status Expired), NOT merely until its
+// `expiresAt` wall-clock passes: getRunningServiceJobs() already returns exactly the non-terminal
+// jobs (it excludes Expired), so every port it reports is still reserved. Release happens ONLY
+// through the owning engine's expireService, which tears the container down on its daemon FIRST
+// and then marks the job Expired — the one point a port is freed. A job whose daemon was removed
+// from config (an "orphan") keeps its reservation: there is no safe way to confirm its container
+// is gone (a local port probe cannot see a remote daemon's host, and a removed daemon is
+// unreachable), so the node never finalizes it from a heuristic. Its port is simply held until the
+// daemon is restored (its engine then expires the job normally) or an operator clears the record;
+// with disjoint daemon ranges this blocks no live daemon. This matches the source
+// buildServiceOnDemandPortInfo advertises, keeping the allocator and the usedHostPorts snapshot
+// aligned.
+export async function seedAllocatedPorts(db: C2DDatabase): Promise<void> {
+  const jobs = await db.getRunningServiceJobs()
+  for (const job of jobs)
+    for (const ep of job.endpoints ?? []) allocatedPorts.add(ep.hostPort)
 }
 
 export async function allocateHostPort(
@@ -195,6 +216,100 @@ export function releaseHostPort(port: number): void {
 // them, they must go back into the set before the container binds them again.
 export function reserveHostPort(port: number): void {
   allocatedPorts.add(port)
+}
+
+export function portInRange(port: number, range: [number, number]): boolean {
+  return Number.isInteger(port) && port >= range[0] && port <= range[1]
+}
+
+// Read-only snapshot of the in-memory host-port reservations that fall inside `range`. Lets
+// getComputeEnvironments surface IN-FLIGHT reservations — a port claimed by a service start
+// that has reserved it but whose job endpoints are not persisted yet — on top of the ports it
+// reads from the running-jobs table. The in-memory set is process-wide (it spans every daemon
+// in the node), so the caller MUST pass its own daemon's hostPortRange: filtering to the range
+// keeps one daemon from advertising another daemon's ports as used. This is exact only because
+// daemon ranges are guaranteed DISJOINT — overlap is rejected at config load by
+// assertNoOverlappingServiceHostPortRanges (src/utils/config/builder.ts). Returns a fresh array.
+export function reservedHostPortsInRange(range: [number, number]): number[] {
+  const out: number[] = []
+  for (const port of allocatedPorts) if (portInRange(port, range)) out.push(port)
+  return out
+}
+
+// Best-effort, NON-reserving freeness check for a specific host port — a port is "free" when it
+// is neither in the in-memory reservation set nor bound at the OS level. Used by the service
+// start handler for a fast 400 on an obviously-unavailable pinned port; it does not reserve, so
+// the authoritative, charge-safe reservation stays in the engine (reserveSpecificHostPort).
+export function isHostPortFree(port: number): Promise<boolean> {
+  if (allocatedPorts.has(port)) return Promise.resolve(false)
+  return isPortFree(port)
+}
+
+// Thrown when a specifically-requested (pinned) host port cannot be reserved — it is out of
+// range or already taken. A CLIENT error: callers map it to 400, not 500.
+export class HostPortUnavailableError extends Error {}
+
+// Reserve a SPECIFIC host port requested by the caller. Mirrors allocateHostPort's atomic
+// reserve-then-check pattern: synchronous has()->add() closes the TOCTOU window, and the
+// reservation is rolled back if the OS port turns out to be busy. `ownedBusyOk` skips BOTH the
+// in-memory and OS checks for a port the caller's own (still-running) service already binds — it
+// will be freed at teardown and re-bound by the new container. Throws HostPortUnavailableError.
+export async function reserveSpecificHostPort(
+  port: number,
+  rangeStart: number,
+  rangeEnd: number,
+  opts: { ownedBusyOk?: boolean } = {}
+): Promise<void> {
+  if (!portInRange(port, [rangeStart, rangeEnd]))
+    throw new HostPortUnavailableError(
+      `host port ${port} is outside the allowed range ${rangeStart}–${rangeEnd}`
+    )
+  // ownedBusyOk: the port is already held by the caller's own (still-running) service — it is
+  // in allocatedPorts and its old container still binds it. Keep it reserved and skip BOTH the
+  // "already taken" check and the OS freeness check (which would both fail for a port we own);
+  // it is freed at teardown and re-bound by the new container. Gated on allocatedPorts.has():
+  // "owned" is inferred from job.endpoints, but seedAllocatedPorts only seeds RUNNING jobs, so a
+  // Stopped/Error service's old port may have been reassigned after a node restart. Only skip the
+  // checks when the port is genuinely still in the live reservation set; otherwise fall through to
+  // the normal reserve + OS-freeness path so a reassigned port is not blindly double-reserved.
+  if (opts.ownedBusyOk && allocatedPorts.has(port)) {
+    allocatedPorts.add(port) // idempotent; stays reserved across the restart
+    return
+  }
+  if (allocatedPorts.has(port))
+    throw new HostPortUnavailableError(`host port ${port} is not free`)
+  allocatedPorts.add(port)
+  if (!(await isPortFree(port))) {
+    allocatedPorts.delete(port)
+    throw new HostPortUnavailableError(`host port ${port} is not free`)
+  }
+}
+
+// Normalize the two command port forms into the canonical internal shape. `ports` (the
+// preferred pair form) supersedes the legacy `exposedPorts` when both are sent (a warning is
+// logged). Omitting both ⇒ no exposed ports (unchanged behaviour). This is the single place
+// precedence is resolved, so HTTP, P2P and directCommand all behave identically.
+export function normalizePortSpec(
+  ports?: ServicePortRequest[],
+  exposedPorts?: number[]
+): { exposedPorts: number[]; requestedHostPorts?: Record<string, number> } {
+  if (ports && ports.length) {
+    if (exposedPorts && exposedPorts.length)
+      CORE_LOGGER.warn(
+        'Both "ports" and "exposedPorts" were provided; using "ports" and ignoring "exposedPorts"'
+      )
+    const requestedHostPorts: Record<string, number> = {}
+    for (const p of ports)
+      if (p.hostPort !== undefined)
+        requestedHostPorts[String(p.containerPort)] = p.hostPort
+    return {
+      exposedPorts: ports.map((p) => p.containerPort),
+      requestedHostPorts: Object.keys(requestedHostPorts).length
+        ? requestedHostPorts
+        : undefined
+    }
+  }
+  return { exposedPorts: exposedPorts ?? [] }
 }
 
 function isPortFree(port: number): Promise<boolean> {

@@ -40,7 +40,7 @@ and `signature` as query parameters (or an auth-token `Authorization` header).
 | `SERVICE_RESTART` | `/api/services/serviceRestart` | POST | Recreate the container (no extra charge); asynchronous like start — returns once the job is `Restarting`, poll `serviceStatus`. Optionally restart on a **new image spec** (bug-fix flow) — see below |
 | `SERVICE_STOP` | `/api/services/serviceStop` | POST | Tear down the container; the paid resource reservation (cpu/ram/gpu + host ports) is kept until `expiresAt`, so the service can be restarted anytime on the same endpoints. `release: true` ends the paid window now and frees it instead (no refund, no restart) |
 | `SERVICE_GET_TEMPLATES` | `/api/services/serviceTemplates` | GET | List operator-published service templates |
-| `SERVICE_GET_STREAMABLE_LOGS` | `/api/services/serviceStreamableLogs` | GET | Stream the container's live stdout/stderr logs — authenticated, owner-scoped; available while `Running` or `Error`; optional `since` to skip history |
+| `SERVICE_GET_STREAMABLE_LOGS` | `/api/services/serviceStreamableLogs` | GET | Stream the container's stdout/stderr logs — authenticated, owner-scoped; followed live while the service has a container (`Running`, `Error` before teardown, or `Stopping`), otherwise the logs saved when its containers were removed, until storage expiry; optional `since` to skip history. See [Service logs](#service-logs) |
 | `SERVICE_GET_RESULT` | `/api/services/serviceResult` | GET | Download the service's `/data/outputs` as a zip — one of its archives (`index`, resumable with `offset`) or the running container's (`live=true`); authenticated, owner-scoped. See [Service outputs](#service-outputs) |
 
 **Start is asynchronous.** `serviceStart` does only the fast, synchronous validation and then
@@ -82,12 +82,12 @@ longer use (the bucket was deleted, or it belongs to someone else and bucket sha
 disabled or the owner was removed from its access list) is refused with `403` before
 anything is torn down, so the running container is left as it was.
 
-**Restart can change the image — atomically.** A restart is either *all-old* or *all-new*;
+**Restart can change the image — atomically.** A restart is either _all-old_ or _all-new_;
 it never mixes new request params over the stored job:
 
 - **REUSE mode** — send no container params and the service restarts on exactly its stored
   spec (image, `userData`, `dockerCmd`, `dockerEntrypoint`).
-- **RESPEC mode** — send *any* container param and the container is rebuilt entirely from the
+- **RESPEC mode** — send _any_ container param and the container is rebuilt entirely from the
   request. `image` is then **required** and exactly one of `tag`/`checksum`/`dockerfile` applies
   (validated like `serviceStart`); `userData`/`dockerCmd`/`dockerEntrypoint` are taken as-sent,
   so anything omitted is empty — never inherited from the old job.
@@ -99,6 +99,75 @@ is present is what makes a partial change impossible: a lone new `dockerCmd`/`us
 would silently run on top of the old image) is rejected with `400`, and a `dockerfile` respec on
 an environment with `allowImageBuild=false` is rejected with `403`. Payment, resources and
 duration are always preserved — only the container spec changes.
+
+**Choosing ports.** A service declares the container ports it exposes; the node publishes each
+on a **host port** and returns the mapping as `endpoints` (`{containerPort, hostPort, url}`).
+Two request shapes, both optional:
+
+- `exposedPorts: number[]` — container ports; the node auto-allocates a host port for each from
+  `hostPortRange` (the original behaviour).
+- `ports: Array<{ containerPort, hostPort? }>` — the same, but you may **pin** a specific host
+  port per entry. Omit `hostPort` to auto-allocate that one. When both fields are sent, `ports`
+  wins (and a warning is logged). A pinned `hostPort` **must** be inside the node's
+  `hostPortRange` and currently free, otherwise the command is rejected (`400 … is outside the
+  allowed range` / `… is not free`). For `serviceStart` the pinned ports are reserved **before**
+  the escrow lock, so a port conflict fails the start with **no charge**. At most **64** ports may
+  be declared per command (either field); a larger array is rejected with a `400`.
+
+> **Operator note.** `hostPortRange` must not overlap any port the node itself binds — the HTTP
+> API (`HTTP_API_PORT`, default `8000`), the P2P ports (`9000-9005`), or the metadata DB
+> (PostgreSQL `5432` / Elasticsearch `9200`). The schema already forbids privileged ports
+> (`< 1024`) and the default `[30000, 32767]` is clear of all node ports; the OS-freeness check is
+> only a last line of defence, so pick a range that cannot collide with the node's own services.
+>
+> **Multiple daemons must use disjoint ranges.** Host-port reservations live in one process-wide
+> pool, so when a node runs several service-enabled docker daemons (multiple
+> `DOCKER_COMPUTE_ENVIRONMENTS` entries) their `hostPortRange`s **must not overlap** — otherwise a
+> reservation on one daemon would block the same port on another and corrupt the per-daemon
+> `usedHostPorts` snapshot below. This is **enforced at startup**: the node **refuses to boot** if
+> two service-enabled daemons have overlapping ranges (two daemons that both omit `hostPortRange`
+> share the default `[30000, 32767]` and so overlap — give each an explicit disjoint range).
+
+**Discovering the range and the ports already in use.** Before pinning a host port, a client needs
+to know (1) which range it may pin inside, and (2) which ports are already taken. Both are
+surfaced on each environment returned by `getComputeEnvironments`, in a per-daemon
+`serviceOnDemand` block:
+
+```jsonc
+"serviceOnDemand": {
+  "nodeHost": "node1.example.com",   // where forwarded ports are reachable
+  "hostPortRange": [30000, 32767],   // the inclusive range a pin must fall inside
+  "usedHostPorts": [30000, 30500],   // host ports in range already reserved or bound
+  "maxPortsPerService": 64           // cap on ports per start/restart command
+}
+```
+
+To pick a host port to pin, choose any value inside `hostPortRange` that is **not** in
+`usedHostPorts`. Because **ports belong to the host the Docker engine runs on, not to a single
+environment**, every environment on the same daemon carries an **identical** `serviceOnDemand`
+block and a **daemon-wide** `usedHostPorts` union — so an environment reports a port as used even
+when the service holding it runs in a *different* environment of the same daemon. A node that
+exposes several daemons (several `DOCKER_COMPUTE_ENVIRONMENTS` entries) reports a separate block
+per daemon, each with its own range and used set. Environments on a daemon that has no
+Service-on-Demand config omit the block entirely.
+
+`usedHostPorts` is a **best-effort snapshot**: a port can be claimed between reading it and
+starting a service, so a pin you believed free can still lose the race. That is harmless — the
+authoritative, charge-safe reservation stays in the start handler (a lost race returns a no-charge
+`400`, or a `Starting` job that becomes `Error`). Treat the block as a hint that makes conflicts
+rare, not a guarantee.
+
+`serviceRestart` accepts `ports` too — independent of REUSE/RESPEC, exactly like `metadata`
+(a port change does **not** require `image`). Send `ports` to change the service's ports; omit it
+to keep the current ones. (Restart reads only `ports`, not the legacy `exposedPorts` — so a client
+that echoes a start body into a restart never changes ports by accident.) On restart the new ports
+are validated and reserved up front, so if a requested host port is unavailable the command is
+rejected and the **running service is left untouched**; on success the old host ports are released
+after the old container is torn down (so the service's `endpoints`/URLs change). Explicit pins are
+reserved first, so an auto-allocated port never lands on one another entry pinned. An unpinned
+container port that is already mapped keeps its current host port **unless** another entry in the
+same request pins it — then the pin wins and the unpinned port moves to a fresh host port.
+Re-pinning a host port the service already holds is allowed.
 
 **The reservation lasts the whole paid window — only `Expired` releases it.** The consumer
 paid for the resources for a time interval and may use them as they please within it:
@@ -183,22 +252,66 @@ restart that had just created it, failing the restart with
 flight, the expiry sweep simply retries on a later tick.
 
 Exclusivity holds **across node processes** too, not just within one: each operation also
-takes a lease row in the SQLite `service_locks` table, so two processes sharing the same
-`databases/` directory and Docker daemon (e.g. an old container still running during a
-redeploy) cannot run conflicting operations on the same service. Leases are heartbeated
+takes a lease in the `service_locks` store of the node database, so two node processes
+sharing the same database (e.g. an old container still running during a redeploy, or
+instances on other hosts) cannot run conflicting operations on the same service. Leases are heartbeated
 every 30 s while the operation runs; a lease not refreshed for 2 minutes belongs to a
 crashed process and is stolen automatically, so no manual cleanup is ever needed.
 
+## HTTPS endpoints (`secureTls`)
+
+`serviceStart` and `serviceRestart` take an optional `secureTls` list of container ports to
+serve over HTTPS:
+
+```json
+"secureTls": [8188, 8189]
+```
+
+- **HTTP ports only.** The node ends TLS and proxies plain HTTP (websockets and streaming
+  included) to the container. Leave non-HTTP ports (SSH, Redis, …) out of the list: they are
+  published plain, and the image must secure them itself.
+- **Endpoints.** Each endpoint has `tls: true|false`. A secure port's `url` is
+  `https://<nodeHost>:<hostPort>`; the other ports keep `http://<nodeHost>:<hostPort>`.
+- **Caddy.** TLS is done by a Caddy container that the node starts and manages (see
+  [networking.md](networking.md#service-tls-the-caddy-proxy)). The node sends Caddy one server
+  per secure port over Caddy's admin API: it listens on the host port, serves the certificate
+  for `nodeHost` and proxies to the container IP on the service network. The service container
+  publishes only the other ports. The node's service loop sends a changed set at once and an
+  unchanged one every minute.
+- **TLS only, no auth.** The node does not check who calls the port; all headers, including
+  `Authorization`, go to the container unchanged. Authentication is the image's own job: the
+  templates gate their ports with their `SERVICE_PASSWORD`.
+- **Restart.** Host ports never change. How a restart keeps, replaces or drops the list:
+  see `serviceRestart` in [API.md](API.md).
+- **When it is available.** An environment advertises `features.secureTls: true` in
+  GET_COMPUTE_ENVIRONMENTS only when it is the node's first local Docker environment
+  (`socketPath`), its `nodeHost` is a public IP or a domain, and Caddy accepted the node's
+  last update. Otherwise a request with a non-empty `secureTls` is rejected before any payment.
+- **The certificate.** Caddy gets and renews it; see
+  [networking.md](networking.md#service-tls-the-caddy-proxy).
+
 ## Readiness and startup progress
 
-`Running` only means the container started. For workloads it recognizes, the node also reports
-whether the service can serve requests and how far its startup downloads have got, on the job
-returned by `SERVICE_GET_STATUS`:
+`Running` only means the container started. The node also reports whether the service can serve
+requests and how far its startup downloads have got, on the job returned by `SERVICE_GET_STATUS`:
 
-- `readiness` — `waiting`, `ready` or `failing`, from a request the node makes to the workload
+- `readiness` — `waiting`, `ready`, `failing` or `unknown`, from a request the node makes to the workload
   itself: vLLM `GET /v1/models` on 8000, llama.cpp `GET /health` on 8080, ComfyUI
-  `GET /system_stats` on 8188. A profile applies only when the service publishes that port, so an
-  app that runs an engine behind its own port reports no readiness and `Running` stays the signal.
+  `GET /system_stats` on 8188. A profile applies only when the service publishes that port. Any
+  other service — an image the node does not recognize, or an app that runs an engine behind its
+  own port — gets the `generic` probe on its first exposed port: `GET /health`, then
+  `/system_stats`, then `/`. No answer or a 5xx (a proxy's 502 for an app that is not up) is not
+  ready; a 2xx or 3xx is ready; a 4xx moves on to the next path, and once all are asked any 4xx
+  other than `401`/`403` means ready. A service behind an auth gate should leave one of those paths
+  open and proxied to the app: a gate that answers `401`/`403` on all of them says nothing about
+  the app behind it, and the service reports `unknown`. So does an engine profile whose own request
+  is refused with `401`/`403`: no other path shows whether the engine has loaded its model.
+  An answer to the generic probe only shows the port is open, so while the service's download
+  manifest (below) lists unfinished items it stays `waiting` (`lastError: model download in
+  progress`). It becomes `ready` once everything listed is complete, or once the download has made
+  no progress for 10 minutes — a failed file the app runs without.
+  `readiness.engine` names the profile that decided. Only a service that publishes
+  no port reports no readiness.
   A service still `waiting` 15 minutes after its container started is logged once as a node warning
   with the last probe error — usually a node that cannot reach its containers.
 - `imagePull` — byte progress of the image pull.
@@ -220,11 +333,13 @@ writes it near the end, so the cache alone can read near zero for most of a down
 received also count anything else the container fetches, so with a known total they are held below
 it: only the files in the cache complete a download.
 
-A service with no engine profile (an app that runs its engine behind its own port) still reports
-`modelDownload` from its manifest, with no `readiness`. With nothing to say when such a service is
+A service that publishes no port still reports `modelDownload` from its manifest, with no
+`readiness`. With nothing to say when such a service is
 ready, the node checks it only within 30 minutes of the container starting unless a manifest has
 appeared, and stops once everything listed is complete. All of it is best-effort and owner-only: a
-missing or wrong manifest only changes what that service's own progress report says.
+missing or wrong manifest only changes what that service's own progress report says. A
+generically probed service that became `ready` with its download unfinished is sampled the same
+way from then on.
 
 ## Service outputs
 
@@ -269,19 +384,50 @@ compute job's outputs:
   `outputArchives: []`.
 - There is no size cap on archives beyond the node's free disk.
 
+## Service logs
+
+`serviceStreamableLogs` follows the container's stdout/stderr live while the service has a
+container. Docker deletes a container's logs together with the container, so the node saves them
+first, which keeps them available after the session ends:
+
+- **They are saved whenever a container of the service goes away**: `serviceStop`, the expiry
+  sweep, a `serviceRestart` (the old container), and the crash recovery at node start. This
+  happens for every service, including one with an output bucket, because the bucket only holds
+  `/data/outputs`. Each container gives one file, `logs-<n>.log`, next to the output archives
+  under `<c2d storage>/services/<serviceId>/`. The files are listed on `serviceStatus` as
+  `logArchives` (`index`, `filename`, `filesize`, `createdAt`, `containerId`, `droppedBytes`
+  when output was cut, and `cutShort` when reading the log timed out, so its newest output may
+  be missing). Saving is best-effort: if it fails, teardown continues and the node only logs the
+  error. A container that logged nothing produces no file.
+- **Only the last 16 MiB of each container's log are kept.** When a container logged more, its
+  oldest output is dropped, and the saved log starts with an `[ocean-node]` line on stderr that
+  says how much was dropped. The node asks Docker for the last 430,000-odd entries only, which
+  always add up to more than 16 MiB, so for a longer log the line gives a lower bound ("at
+  least …").
+- **Only the logs of the last 5 containers are kept.** Saving a sixth deletes the oldest file, so
+  a service holds at most 80 MiB of saved logs however often it is restarted.
+- **Once the service has no container, `serviceStreamableLogs` serves the saved logs**, oldest
+  container first, in the same multiplexed format as the live stream. The stream ends after the
+  last line instead of following. `since` works the same way. The route returns `404` only when
+  there is neither a container nor a saved log. While a container exists, only its own live log
+  is returned, so after a `serviceRestart` the previous containers' logs are not included.
+- **Saved logs expire with the output archives**: `storageExpiry` seconds after `expiresAt`, by
+  the same cron. The service record is kept, with `logArchives: []`.
+
 ## Configuration
 
 Service-on-demand is configured per Docker connection under `serviceOnDemand`:
 
-| Field | Meaning |
-| --- | --- |
-| `enabled` | Master switch for the feature on this connection. |
-| `nodeHost` | Externally reachable host used to build endpoint URLs. |
-| `hostPortRange` | `[start, end]` range the node allocates published host ports from. |
-| `minDurationSeconds` | Hard floor under a service's duration for this daemon (default 0 — no floor). An environment may raise it with its own `minServiceDuration`; a smaller per-env value is clamped up to this one at startup, with a warning. |
-| `maxDurationSeconds` | Hard ceiling on a service's lifetime for this daemon (default 86400). An environment may lower it with its own `maxServiceDuration`; a larger per-env value is clamped to this one at startup, with a warning. |
-| `allowImageBuild` | If true, consumers may submit an inline `dockerfile` to build. |
-| `buildTimeoutSeconds` | Max wall-clock seconds an inline-`dockerfile` build may run before it is aborted. Separate from the service duration and capped at it. Optional; defaults to `300`. An environment may override it per-env with its own `buildTimeoutSeconds`. |
+| Field                 | Meaning                                                                                                                                                                                                                                                      |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `enabled`             | Master switch for the feature on this connection.                                                                                                                                                                                                            |
+| `nodeHost`            | Externally reachable host used to build endpoint URLs. A public IP or domain is also the name of the node's TLS certificate (see [HTTPS endpoints](#https-endpoints-securetls)).                                                                             |
+| `letsEncryptAcmePath` | Optional. Host path of an `acme.json` (Traefik's format), on nodes where another proxy holds ports 80 and 443: service TLS then uses its certificate for `nodeHost` (see [networking.md](networking.md#nodes-where-a-proxy-already-holds-ports-80-and-443)). |
+| `hostPortRange`       | `[start, end]` range the node allocates published host ports from.                                                                                                                                                                                           |
+| `minDurationSeconds`  | Hard floor under a service's duration for this daemon (default 0 — no floor). An environment may raise it with its own `minServiceDuration`; a smaller per-env value is clamped up to this one at startup, with a warning.                                   |
+| `maxDurationSeconds`  | Hard ceiling on a service's lifetime for this daemon (default 86400). An environment may lower it with its own `maxServiceDuration`; a larger per-env value is clamped to this one at startup, with a warning.                                               |
+| `allowImageBuild`     | If true, consumers may submit an inline `dockerfile` to build.                                                                                                                                                                                               |
+| `buildTimeoutSeconds` | Max wall-clock seconds an inline-`dockerfile` build may run before it is aborted. Separate from the service duration and capped at it. Optional; defaults to `300`. An environment may override it per-env with its own `buildTimeoutSeconds`.               |
 
 Whether a given environment accepts services is gated by its `features.services` flag,
 and access can be restricted with the environment's `access` allow-list
@@ -397,10 +543,10 @@ huggingface.co on every start, because a service container starts with an empty 
 A node can point every service at a local caching mirror instead, so the second and later
 starts of the same model are served from the host's disk. Off by default; two env vars:
 
-| Env var | Config field | Meaning |
-| --- | --- | --- |
-| `SERVICE_HF_MIRROR_URL` | `serviceHfMirrorUrl` | Mirror URL as **service containers** reach it, e.g. `http://172.17.0.1:8092`. When set, every service gets `HF_ENDPOINT=<url>` and `HF_HUB_DISABLE_XET=1`. Must be `http://` or `https://`; anything else is logged and the feature stays off (the node still starts). |
-| `SERVICE_HF_CLIENT_PATCH` | `serviceHfClientPatch` | Ship the node's download-client patch into services (see below). Defaults to `true` when a mirror is set, `false` otherwise; `false` turns it off, `true` without a mirror applies the patch alone. |
+| Env var                   | Config field           | Meaning                                                                                                                                                                                                                                                                |
+| ------------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SERVICE_HF_MIRROR_URL`   | `serviceHfMirrorUrl`   | Mirror URL as **service containers** reach it, e.g. `http://172.17.0.1:8092`. When set, every service gets `HF_ENDPOINT=<url>` and `HF_HUB_DISABLE_XET=1`. Must be `http://` or `https://`; anything else is logged and the feature stays off (the node still starts). |
+| `SERVICE_HF_CLIENT_PATCH` | `serviceHfClientPatch` | Ship the node's download-client patch into services (see below). Defaults to `true` when a mirror is set, `false` otherwise; `false` turns it off, `true` without a mirror applies the patch alone.                                                                    |
 
 Only **service** containers get any of this; compute jobs are unchanged.
 
@@ -583,7 +729,7 @@ then `docker network rm t`.
 - **⚠️ Low ports won't bind inside the container.** Because `CapDrop: ['ALL']` removes
   `NET_BIND_SERVICE`, a process **inside** the container cannot bind to a container port
   below 1024. Have your service listen on a **high port** (the externally published
-  *host* port is allocated by the node from `hostPortRange` regardless). If a specific
+  _host_ port is allocated by the node from `hostPortRange` regardless). If a specific
   image genuinely needs a low in-container port, that requires explicitly adding
   `CapAdd: ['NET_BIND_SERVICE']` in the engine — it is intentionally not enabled by
   default.
@@ -623,23 +769,24 @@ then `docker network rm t`.
   that address; results are restricted to services owned by it, so one consumer cannot
   read another's job records or endpoint URLs. That said, a published service endpoint is
   still reachable by anyone who learns or guesses its URL — the node only port-forwards
-  and does not authenticate traffic to the container, so put your own authentication in
-  front of any sensitive service and do not rely on endpoint-URL secrecy as access
-  control.
+  (or, with `secureTls`, adds TLS) and does not authenticate traffic to the container, so
+  put your own authentication in front of any sensitive service and do not rely on
+  endpoint-URL secrecy as access control.
 
 - **`serviceStreamableLogs` is authenticated and owner-scoped, like `serviceStatus`.**
   Container stdout/stderr can leak secrets or sensitive request data, so the same
   proof-of-`consumerAddress` + ownership check gates log access — a non-owner gets `401`.
-  Logs are only served while the service is `Running` or `Error` (a crashed container's
-  logs stay available for diagnosis until `stop`/`restart` tears it down); otherwise the
-  route returns `404`. By default the full history since container start is returned before
+  Logs are followed live while the service has a container (`Running`, or `Error` until
+  `stop`/`restart` tears the crashed container down). After that the logs saved at teardown are
+  served until storage expiry (see [Service logs](#service-logs)), and the route returns `404`
+  only when there are none. By default the full history since container start is returned before
   the stream switches to following live output — for a service that has been running for
   days or weeks that can be a lot of data, so pass `since` (a Unix timestamp, or a relative
   duration like `1h`) to skip straight to recent output.
 
 - **`serviceResult` is authenticated and owner-scoped, like `serviceStreamableLogs`.** A
   service's outputs are its owner's data; a non-owner gets the same `400` as an unknown
-  `serviceId`. The node-wide `serviceList` leaves out `outputArchives`.
+  `serviceId`. The node-wide `serviceList` leaves out `outputArchives` and `logArchives`.
 
 - **`allowImageBuild` runs arbitrary build instructions.** When enabled, a consumer's
   inline `dockerfile` is built by the Docker daemon, so its `RUN` steps execute arbitrary
