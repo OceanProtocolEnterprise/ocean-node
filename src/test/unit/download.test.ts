@@ -25,6 +25,7 @@ import { DDO, DDOManager, Service } from '@oceanprotocol/ddo-js'
 import { Wallet } from 'ethers'
 import { createHashForSignature, safeSign } from '../utils/signature.js'
 import { KeyManager } from '../../components/KeyManager/index.js'
+import { ddoEOPV5 } from '../data/ddo.js'
 
 let envOverrides: OverrideEnvConfig[]
 let config: OceanNodeConfig
@@ -149,6 +150,22 @@ describe('Should validate files structure for download', () => {
     // validate the structure of the files object
     const service = DDOManager.getDDOClass(ddoObj).getServiceByIndex(0) as Service
     expect(validateFilesStructure(ddoObj, service, decryptedFileArray)).to.be.equal(true)
+  })
+
+  it('should validate "nftAddress" and "datatokenAddress" from files of a v5 DDO', () => {
+    const service = DDOManager.getDDOClass(ddoEOPV5).getServiceByIndex(0) as Service
+    const decryptedFiles = {
+      nftAddress: ddoEOPV5.credentialSubject.nftAddress,
+      datatokenAddress: service.datatokenAddress,
+      files: [] as any[]
+    }
+    expect(validateFilesStructure(ddoEOPV5, service, decryptedFiles)).to.be.equal(true)
+    expect(
+      validateFilesStructure(ddoEOPV5, service, {
+        ...decryptedFiles,
+        nftAddress: '0x3b7aE751aBA144e9A0ffc5A5C1D00bB4055A7bDc'
+      })
+    ).to.be.equal(false)
   })
 
   it('should NOT validate "nftAddress" and "datatokenAddress" from files', async () => {
