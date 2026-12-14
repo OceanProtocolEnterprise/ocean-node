@@ -80,7 +80,7 @@ const v5 = (
 })
 
 const A = v5(
-  'did:op:query-a',
+  'did:ope:query-a',
   {
     nftAddress: address('e1'),
     dataspace: 'ds-1',
@@ -99,7 +99,7 @@ const A = v5(
         datatokenAddress: address('d2'),
         serviceEndpoint: NODE1,
         compute: {
-          publisherTrustedAlgorithms: [{ did: 'did:op:query-b', serviceId: 'algo-svc' }],
+          publisherTrustedAlgorithms: [{ did: 'did:ope:query-b', serviceId: 'algo-svc' }],
           publisherTrustedAlgorithmPublishers: [OWNER_B]
         }
       }
@@ -117,7 +117,7 @@ const A = v5(
   }
 )
 const B = v5(
-  'did:op:query-b',
+  'did:ope:query-b',
   {
     nftAddress: address('e2'),
     dataspace: 'ds-1',
@@ -144,7 +144,7 @@ const B = v5(
   }
 )
 const C = v5(
-  'did:op:query-c',
+  'did:ope:query-c',
   {
     nftAddress: address('e3'),
     dataspace: 'ds-2',
@@ -184,7 +184,7 @@ C.indexedMetadata.stats[0].prices.push(
   ...Array.from({ length: 100 }, (_, i) => ({ type: 'fixedrate', price: `${300 + i}` }))
 )
 const D = v5(
-  'did:op:query-d',
+  'did:ope:query-d',
   {
     nftAddress: address('e4'),
     dataspace: 'ds-1',
@@ -239,7 +239,7 @@ const E = {
   })
 }
 // not indexed yet: no indexedMetadata
-const F = v5('did:op:query-f', {
+const F = v5('did:ope:query-f', {
   nftAddress: address('e6'),
   dataspace: 'ds-1',
   metadata: {
