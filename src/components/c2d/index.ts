@@ -7,6 +7,9 @@ import { CORE_LOGGER } from '../../utils/logging/common.js'
 import { errorSummary } from '../../utils/logging/redact.js'
 import { DBComputeJob } from '../../@types/index.js'
 import type {
+  ComputeAlgorithm,
+  ComputeAsset,
+  ComputeAssetRef,
   ContainerMetricsSnapshot,
   DBComputeJobMetadata,
   PublicComputeJob
@@ -116,15 +119,24 @@ export function sanitizePublicMetrics(
   return pub as ContainerMetricsSnapshot
 }
 
+function toComputeAssetRef({
+  documentId,
+  serviceId
+}: ComputeAlgorithm | ComputeAsset): ComputeAssetRef {
+  return { documentId, serviceId }
+}
+
 // Maps a DBComputeJob to the public ComputeJob shape by stripping node-internal fields.
 //
 // By DEFAULT `runtimeMetrics` is stripped — this same default-shape is serialized into the
 // on-chain escrow claim proof (compute_engine_docker.ts), which MUST stay deterministic and
 // metrics-free. Pass { includeMetrics: true } ONLY on the authenticated owner status path to
 // keep a sanitized snapshot; never for the proof.
+// `includeAssetRefs` exposes only the documentId/serviceId of the job's algorithm and
+// datasets, never their fileObject ciphertexts, envs or rawcode.
 export function omitDBComputeFieldsFromComputeJob(
   dbCompute: DBComputeJob,
-  opts: { includeMetrics?: boolean } = {}
+  opts: { includeMetrics?: boolean; includeAssetRefs?: boolean } = {}
 ): PublicComputeJob {
   const keysToOmit = [
     'clusterHash',
@@ -132,6 +144,8 @@ export function omitDBComputeFieldsFromComputeJob(
     'publishlogURL',
     'algologURL',
     'outputsURL',
+    'algorithm',
+    'assets',
     'isRunning',
     'isStarted',
     'containerImage',
@@ -140,9 +154,18 @@ export function omitDBComputeFieldsFromComputeJob(
     'outputBucketId'
   ]
   if (!opts.includeMetrics) keysToOmit.push('runtimeMetrics')
+  const { algorithm, assets } = dbCompute
   const job = deleteKeysFromObject(dbCompute, keysToOmit) as PublicComputeJob
   if (opts.includeMetrics && dbCompute.runtimeMetrics) {
     job.runtimeMetrics = sanitizePublicMetrics(dbCompute.runtimeMetrics)
+  }
+  if (opts.includeAssetRefs) {
+    if (algorithm) {
+      job.algorithm = toComputeAssetRef(algorithm)
+    }
+    if (Array.isArray(assets)) {
+      job.assets = assets.map(toComputeAssetRef)
+    }
   }
   return job
 }

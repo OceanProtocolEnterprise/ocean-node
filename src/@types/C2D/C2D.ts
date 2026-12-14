@@ -380,12 +380,16 @@ export interface ComputeJob {
   payment?: DBComputeJobPayment
 }
 
+export type ComputeAssetRef = Pick<ComputeAsset, 'documentId' | 'serviceId'>
+
 // Public compute-job response shape: the base ComputeJob plus the OPTIONAL, sanitized runtime
 // metrics that the owner status path may attach (never present by default, and never in the
 // escrow proof). Keeps ComputeJob itself free of the field while giving the status path a typed
 // return instead of an `any` cast.
 export interface PublicComputeJob extends ComputeJob {
   runtimeMetrics?: ContainerMetricsSnapshot
+  algorithm?: ComputeAssetRef
+  assets?: ComputeAssetRef[]
 }
 
 export interface ComputeOutputEncryption {

@@ -2234,7 +2234,8 @@ export class C2DEngineDocker extends C2DEngine {
         sameAddress(job.owner, consumerAddress) ||
         includesAddress(job.additionalViewers, consumerAddress)
       const res: ComputeJob = omitDBComputeFieldsFromComputeJob(job, {
-        includeMetrics: includeMetrics && isOwner
+        includeMetrics: includeMetrics && isOwner,
+        includeAssetRefs: true
       })
       // add results for algoLogs
       res.results = await this.getResults(job.jobId)
