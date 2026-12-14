@@ -1,4 +1,4 @@
-import { DDOManager, ddoElasticMappings } from '@oceanprotocol/ddo-js'
+import { ddoElasticMappings } from '@oceanprotocol/ddo-js'
 import { MetadataStates } from '../../utils/constants.js'
 
 // The groups of DDOs, one for each DDO version: an index on Elasticsearch. The node status
@@ -17,9 +17,7 @@ const SHORT_RECORD_STATES: number[] = [MetadataStates.DEPRECATED, MetadataStates
 
 // the group of a DDO; undefined for a DDO with no version
 export function ddoSchemaName(ddo: Record<string, any>): string | undefined {
-  const ddoData = DDOManager.getDDOClass(ddo).getDDOData()
-  const state =
-    'indexedMetadata' in ddoData ? ddoData?.indexedMetadata?.nft?.state : undefined
+  const state = ddo.indexedMetadata?.nft?.state
   if (ddo.version === SHORT_RECORD_VERSION || SHORT_RECORD_STATES.includes(state)) {
     return DDO_SHORT_SCHEMA
   }

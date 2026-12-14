@@ -492,7 +492,7 @@ describe('SQL index stores', () => {
       expect(await stores.ddo.create(noMetadata)).to.equal(null)
       expect(await stores.ddo.retrieve('did:op:invalid')).to.equal(null)
       expect(() => stores.ddo.create({ id: 'did:op:x', version: '0.0.1' })).to.throw(
-        'Unsupported DDO version: 0.0.1'
+        'Schema for version 0.0.1 not found'
       )
     })
 
