@@ -132,8 +132,6 @@ export function omitDBComputeFieldsFromComputeJob(
     'publishlogURL',
     'algologURL',
     'outputsURL',
-    'algorithm',
-    'assets',
     'isRunning',
     'isStarted',
     'containerImage',
