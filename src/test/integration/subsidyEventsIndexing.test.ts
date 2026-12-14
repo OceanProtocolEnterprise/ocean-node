@@ -2,6 +2,7 @@ import { assert, expect } from 'chai'
 import { JsonRpcProvider, Signer, ethers, parseUnits } from 'ethers'
 import { Readable } from 'stream'
 import OceanToken from '@oceanprotocol/contracts/artifacts/contracts/utils/OceanToken.sol/OceanToken.json' with { type: 'json' }
+import EnterpriseEscrowJson from '@oceanprotocol/contracts/artifacts/contracts/escrow/EnterpriseEscrow.sol/EnterpriseEscrow.json' with { type: 'json' }
 import EscrowJson from '@oceanprotocol/contracts/artifacts/contracts/escrow/Escrow.sol/Escrow.json' with { type: 'json' }
 import OPFSubsidyProvider from '@oceanprotocol/contracts/artifacts/contracts/subsidy/OPFSubsidyProvider.sol/OPFSubsidyProvider.json' with { type: 'json' }
 import OneTimeSubsidyProvider from '@oceanprotocol/contracts/artifacts/contracts/subsidy/OneTimeSubsidyProvider.sol/OneTimeSubsidyProvider.json' with { type: 'json' }
@@ -11,7 +12,7 @@ import { OceanNode } from '../../OceanNode.js'
 import { RPCS } from '../../@types/blockchain.js'
 import {
   DEVELOPMENT_CHAIN_ID,
-  getOceanArtifactsAdresses,
+  getEscrowAddressForChain,
   getOceanArtifactsAdressesByChainId,
   getDiscoveredSubsidyProviders,
   clearDiscoveredSubsidyProviders
@@ -172,11 +173,8 @@ describe('Subsidy provider indexing (events + characteristics + query commands)'
       true
     )
 
-    let artifactsAddresses = getOceanArtifactsAdressesByChainId(DEVELOPMENT_CHAIN_ID)
-    if (!artifactsAddresses) {
-      artifactsAddresses = getOceanArtifactsAdresses().development
-    }
-    escrowAddress = artifactsAddresses?.Escrow
+    const artifactsAddresses = getOceanArtifactsAdressesByChainId(chainId)
+    escrowAddress = getEscrowAddressForChain(chainId, config.isEnterprise)
     paymentToken = artifactsAddresses?.Ocean
 
     provider = new JsonRpcProvider('http://127.0.0.1:8545')
@@ -193,25 +191,18 @@ describe('Subsidy provider indexing (events + characteristics + query commands)'
     }
 
     tokenContract = new ethers.Contract(paymentToken, OceanToken.abi, nodeAccount)
-    escrowAsNode = new ethers.Contract(escrowAddress, EscrowJson.abi, nodeAccount)
+    const escrowAbi =
+      escrowAddress === artifactsAddresses.EnterpriseEscrow
+        ? EnterpriseEscrowJson.abi
+        : EscrowJson.abi
+    escrowAsNode = new ethers.Contract(escrowAddress, escrowAbi, nodeAccount)
+    const escrowAsPayer = new ethers.Contract(escrowAddress, escrowAbi, payerAccount)
 
     await (await tokenContract.mint(payerAddress, BIG)).wait()
     await (await tokenContract.connect(payerAccount).approve(escrowAddress, BIG)).wait()
+    await (await escrowAsPayer.deposit(paymentToken, parseUnits('1000', 18))).wait()
     await (
-      await new ethers.Contract(escrowAddress, EscrowJson.abi, payerAccount).deposit(
-        paymentToken,
-        parseUnits('1000', 18)
-      )
-    ).wait()
-    await (
-      await new ethers.Contract(escrowAddress, EscrowJson.abi, payerAccount).authorize(
-        paymentToken,
-        nodeAddress,
-        BIG,
-        BIG,
-        1000,
-        0
-      )
+      await escrowAsPayer.authorize(paymentToken, nodeAddress, BIG, BIG, 1000, 0)
     ).wait()
 
     // Deploy both providers (owned by nodeAccount), then register them with the node BEFORE the
