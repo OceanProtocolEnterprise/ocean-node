@@ -1160,7 +1160,7 @@ export class C2DEngineDocker extends C2DEngine {
           // INVARIANT: the claim proof MUST use the default (metrics-free) omit shape so it
           // stays deterministic. Never pass { includeMetrics: true } here — runtimeMetrics is
           // volatile and would make the signed proof unstable.
-          const proof = JSON.stringify(omitDBComputeFieldsFromComputeJob(job))
+          const proof = JSON.stringify(omitDBComputeFieldsFromComputeJob({ ...job }))
           jobsToClaim.push({ job, cost, proof })
         } else {
           // No payment due, cancel the lock
