@@ -17,6 +17,7 @@ import { PROTOCOL_COMMANDS } from '../../../utils/constants.js'
 import { streamToObject } from '../../../utils/util.js'
 import { runItemQuery } from '../../../components/core/handler/itemQueryHandler.js'
 import { parseItemQuery } from '../../../components/database/itemQuery.js'
+import { ddoSchemaName } from '../../../components/database/ddoSchemas.js'
 import { SqlDdoDatabase } from '../../../components/database/sql/SqlDdo.js'
 import { SqlDocuments } from '../../../components/database/sql/SqlDocuments.js'
 import type { SqlClient } from '../../../components/database/sql/SqlClient.js'
@@ -412,6 +413,18 @@ const CASES: Case[] = [
     ids: [D.id]
   },
   {
+    name: 'own profile: an unlisted asset on the indexed nodes',
+    body: {
+      filter: onChain({
+        owners: [OWNER_B],
+        includeUnlisted: true,
+        serviceEndpoints: [NODE1],
+        serviceTypes: ['access']
+      })
+    },
+    ids: [D.id]
+  },
+  {
     name: 'published assets of an owner, with purgatory, owner in lower case',
     body: {
       filter: onChain({ owners: [OWNER_A.toLowerCase()], includePurgatory: true })
@@ -689,10 +702,10 @@ describeOnElasticsearch(
       store = await ElasticsearchDdoDatabase.create(config)
       client = await createElasticsearchClientWithRetry(config)
       await store.deleteAllAssetsFromChain(CHAIN)
-      // stored as they are, in the index of their version
+      // stored as they are, in the index that the node picks for them
       for (const doc of DOCUMENTS) {
         await client.index({
-          index: doc.version === '5.0.0' ? 'op_ddo_v5.0.0' : 'op_ddo_v4.1.0',
+          index: ddoSchemaName(doc),
           id: doc.id,
           document: doc,
           refresh: 'wait_for'
