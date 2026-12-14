@@ -347,6 +347,38 @@ describe('Compute Jobs Database', () => {
     )
   })
 
+  it('should keep only the algorithm and asset references with includeAssetRefs', () => {
+    const source: any = {
+      jobId: 'job-1',
+      owner: '0x00000000000000000000000000000000000000ab',
+      algorithm: {
+        documentId: 'did:op:algo',
+        serviceId: 'algo-service',
+        fileObject: 'ENCRYPTED_ALGO_FILEOBJECT_CIPHERTEXT',
+        envs: { SECRET_TOKEN: 'ALGO_ENV_SECRET' },
+        meta: { rawcode: 'print(1)' }
+      },
+      assets: [
+        {
+          documentId: 'did:op:dataset',
+          serviceId: 'dataset-service',
+          fileObject: 'ENCRYPTED_DATASET_FILEOBJECT_CIPHERTEXT'
+        }
+      ]
+    }
+    const output = omitDBComputeFieldsFromComputeJob(source as DBComputeJob, {
+      includeAssetRefs: true
+    })
+
+    expect(output.algorithm).to.deep.equal({
+      documentId: 'did:op:algo',
+      serviceId: 'algo-service'
+    })
+    expect(output.assets).to.deep.equal([
+      { documentId: 'did:op:dataset', serviceId: 'dataset-service' }
+    ])
+  })
+
   it('should check manifest platform against local platform env', () => {
     const arch = os.machine() // ex: arm
     const platform = os.platform() // ex: linux
