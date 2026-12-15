@@ -2,16 +2,20 @@ import { Stream } from 'stream'
 import { RPCS } from './blockchain'
 import { C2DClusterInfo, C2DDockerConfig } from './C2D/C2D'
 import { FeeStrategy } from './Fees'
-import { Schema } from '../components/database'
+import type { DdoSchema } from '../components/database/index.js'
 import { KeyProviderType } from './KeyManager'
 import type { PersistentStorageConfig } from './PersistentStorage.js'
 import type { AccessList } from './AccessList'
 
+export const DATABASE_TYPES = ['sqlite', 'postgresql', 'elasticsearch'] as const
+export type DatabaseType = (typeof DATABASE_TYPES)[number]
+
+// url, username and password are set for postgresql and elasticsearch only
 export interface OceanNodeDBConfig {
-  url: string | null
+  dbType: DatabaseType
+  url?: string
   username?: string
   password?: string
-  dbType: string | null
 }
 
 // deny list of peer ids and ips (for rate limiting purposes)
@@ -167,7 +171,7 @@ export interface OceanNodeConfig {
   p2pConfig: OceanNodeP2PConfig | null
   hasIndexer: boolean
   hasHttp: boolean
-  dbConfig?: OceanNodeDBConfig
+  dbConfig: OceanNodeDBConfig
   // startup database-init retry: attempts, initial backoff (ms) and backoff ceiling (ms)
   dbInitMaxAttempts: number
   dbInitRetryDelay: number
@@ -178,6 +182,9 @@ export interface OceanNodeConfig {
   arweaveGateway?: string | null
   supportedNetworks?: RPCS
   claimDurationTimeout: number
+  // When false (default), zero-amount escrow lock/claim skips the on-chain tx and records the
+  // `0xempty` sentinel; true submits the real zero-value transaction on-chain. (ESCROW_EMPTY_TX)
+  escrowEmptyTx: boolean
   indexingNetworks?: RPCS
   c2dClusters: C2DClusterInfo[]
   accountPurgatoryUrl: string | null
@@ -222,6 +229,23 @@ export interface OceanNodeConfig {
   validateUnsignedDDO?: boolean
   skipFeeTokenValidation?: boolean
   jwtSecret?: string
+  // keys per-instance state (node metrics); getInstanceId() falls back to the peer id
+  instanceId?: string
+  // Scoped auth tokens (plan §8). Seconds unless noted.
+  // Hard cap on token lifetime (default 86400 = 24h); the node rejects an over-cap validUntil
+  // and defaults legacy (omitted-validUntil) tokens to createdAt + this.
+  maxTokenLifetime?: number
+  // Unreachable-issuer policy for the foreign-token revocation dial (plan §7/§8.1).
+  tokenRevocationFallback?: 'closed' | 'cache' | 'open'
+  // Soft-fail grace window (seconds); only consulted in `cache` mode. 0 = fail-closed.
+  tokenSoftFailGrace?: number
+  // How long a positive revocation verdict suppresses re-dialing (seconds). 0 = always re-dial.
+  tokenRevalidateInterval?: number
+  // Operator federation — lever B (plan §17.1).
+  allowCrossNodeTokens?: boolean
+  trustedTokenIssuers?: string[]
+  // OJ-03 (plan §14.4): per-caller rate limit (req/min) for the status challenge-signing path.
+  statusChallengeRateLimit?: number
   httpCertPath?: string
   httpKeyPath?: string
   enableBenchmark?: boolean
@@ -289,6 +313,24 @@ export interface OceanNodeP2PStatus {
   dhtMode?: string
 }
 
+// OJ-03 + scoped-token policy exposed in `status` (plan §17.2). This is static config, safe to
+// include in the cached status object. `signedChallenge` (below) is per-request and never cached.
+export interface AuthTokenPolicyStatus {
+  // from MAX_TOKEN_LIFETIME — clients cap validUntil to this (seconds)
+  maxTokenLifetime: number
+  // 'disabled' when foreign tokens are rejected; 'allowlist' when honored only from trustedIssuers.
+  // ('open' is intentionally unreachable: enabling with an empty allowlist fails at startup.)
+  crossNode: 'disabled' | 'allowlist'
+  // present only when crossNode === 'allowlist'
+  trustedIssuers?: string[]
+  // behaviour when a token's issuer is unreachable (plan §8.1)
+  revocationFallback: 'closed' | 'cache' | 'open'
+  // seconds; present only when revocationFallback === 'cache'
+  softFailGrace?: number
+  // OJ-03: node supports the status clientChallenge / signedChallenge proof-of-possession
+  challengeSupported: true
+}
+
 export interface OceanNodeStatus {
   id: string
   publicKey: string
@@ -297,6 +339,12 @@ export interface OceanNodeStatus {
   version: string
   http: boolean
   p2p: boolean
+  // OJ-03 (plan §14): present only when the request included a `clientChallenge`; the node's
+  // libp2p-identity-key signature over utf8(STATUS_CHALLENGE_DOMAIN + clientChallenge). Computed
+  // per request and NEVER stored in the cached status object.
+  signedChallenge?: string
+  // Node auth-token policy (plan §17.2). Static config, part of the cached status object.
+  authTokenPolicy?: AuthTokenPolicyStatus
   // whether a Policy Server is configured (POLICY_SERVER_URL); clients use it to decide
   // whether to run the credential (SSI) flow before download/compute
   isPSConfigured: boolean
@@ -305,8 +353,14 @@ export interface OceanNodeStatus {
   /** Present only when the P2P interface is enabled and running. */
   p2pStatus?: OceanNodeP2PStatus
   provider: OceanNodeProvider[]
+  // Populated for DETAILED status only (it reads lastIndexedBlock from the metadata DB per chain).
+  // Basic status returns an empty array to keep the health-check path off the DB.
   indexer: OceanNodeIndexer[]
   escrowAddress: AddressPerChain
+  // Seconds reserved to claim an escrow payment (ESCROW_CLAIM_TIMEOUT / config.claimDurationTimeout,
+  // default 3600). Added to maxJobDuration when locking escrow, so clients can see how long funds
+  // stay locked beyond a job's runtime.
+  claimDurationTimeout?: number
   supportedStorage: StorageTypes
   platform: any
   uptime?: number // seconds since start
@@ -320,7 +374,7 @@ export interface OceanNodeStatus {
   subsidyProviderAllowedImages?: Record<string, string[]>
   // detailed information
   c2dClusters?: any[]
-  supportedSchemas?: Schema[]
+  supportedSchemas?: DdoSchema[]
   persistentStorage?: {
     accessLists?: AccessList[]
     allowBucketSharing?: boolean

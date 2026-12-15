@@ -4,7 +4,7 @@ import { getProvidersForStringRoute, getProvidersForStringsRoute } from './dids.
 import { directCommandRoute } from './commands.js'
 import { logRoutes } from './logs.js'
 import { providerRoutes } from './provider.js'
-import { aquariusRoutes } from './aquarius.js'
+import { ddoRoutes } from './ddo.js'
 import { rootEndpointRoutes } from './rootEndpoint.js'
 import { fileInfoRoute } from './fileInfo.js'
 import { computeRoutes } from './compute.js'
@@ -17,6 +17,8 @@ import { maintenanceRoutes } from './maintenance.js'
 import { persistentStorageRoutes } from './persistentStorage.js'
 import { accessListRoutes } from './accessList.js'
 import { escrowRoutes } from './escrow.js'
+import { queryRoutes } from './query.js'
+import { subsidyRoutes } from './subsidy.js'
 import { nodeMetricsRoutes } from './nodeMetrics.js'
 
 export * from './getOceanPeers.js'
@@ -46,12 +48,13 @@ httpRoutes.use(fileInfoRoute)
 // /api/services/initialize
 // /api/services/nonce
 httpRoutes.use(providerRoutes)
-// /api/aquarius/assets/ddo/:did
-// /api/aquarius/assets/metadata/:did
-// /api/aquarius/assets/metadata/query
-// /api/aquarius/state/ddo
-// /api/aquarius/assets/ddo/validate
-httpRoutes.use(aquariusRoutes)
+// /api/query/{item}
+httpRoutes.use(queryRoutes)
+// /api/query (deprecated)
+// /api/ddo/state
+// /api/ddo/validate
+// /api/ddo/:did
+httpRoutes.use(ddoRoutes)
 httpRoutes.use(rootEndpointRoutes)
 // /api/services/computeEnvironments
 httpRoutes.use(computeRoutes)
@@ -74,6 +77,10 @@ httpRoutes.use(accessListRoutes)
 // escrow events routes
 // /api/services/escrow/events
 httpRoutes.use(escrowRoutes)
+
+// subsidy events + provider characteristics routes
+// /api/query/subsidy/events , /api/query/subsidy/providers
+httpRoutes.use(subsidyRoutes)
 // node metrics routes
 // /nodeMetrics
 // /nodeMetrics/history

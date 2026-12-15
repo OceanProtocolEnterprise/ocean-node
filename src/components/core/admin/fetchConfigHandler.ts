@@ -6,9 +6,13 @@ import {
   buildInvalidParametersResponse
 } from '../../httpRoutes/validateCommands.js'
 import { ReadableString } from '../../P2P/handleProtocolCommands.js'
-import { loadConfigFromFile } from '../../../utils/config/index.js'
+import { loadConfigFromFile, redactConfigSecrets } from '../../../utils/config/index.js'
 
 export class FetchConfigHandler extends AdminCommandHandler {
+  // Read-only admin command: may be authorized by a bearer auth token (scopable), not only a
+  // signature (plan §16.2). The ALLOWED_ADMINS gate still applies at consumption.
+  protected readonly allowAuthToken: boolean = true
+
   async validate(command: AdminFetchConfigCommand): Promise<ValidateParams> {
     return await super.validate(command)
   }
@@ -22,11 +26,10 @@ export class FetchConfigHandler extends AdminCommandHandler {
     }
 
     try {
-      const config = loadConfigFromFile()
-      config.keys.privateKey = '[*** HIDDEN CONTENT ***]'
-      // the file can still hold an `over` copy of the raw private key, saved by a client
-      // that echoed an older pushConfig response back
-      delete (config as Record<string, any>).over
+      // Redact ALL secrets (privateKey, jwtSecret, DB credentials, KMS config), not just the
+      // private key: a leaked jwtSecret alone lets the holder forge auth tokens for any user.
+      // Also drops any `over` copy of the raw key echoed back into the file by a client.
+      const config = redactConfigSecrets(loadConfigFromFile())
 
       return new Promise<P2PCommandResponse>((resolve) => {
         resolve({

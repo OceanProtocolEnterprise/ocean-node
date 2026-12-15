@@ -29,9 +29,10 @@ import ERC721Template from '@oceanprotocol/contracts/artifacts/contracts/templat
 import { toString as uint8ArrayToString } from 'uint8arrays/to-string'
 import ERC20Template from '@oceanprotocol/contracts/artifacts/contracts/templates/ERC20TemplateEnterprise.sol/ERC20TemplateEnterprise.json' with { type: 'json' }
 import { fetchTransactionReceipt } from '../../core/utils/validateOrders.js'
-import { withRetrial, isProviderError } from '../utils.js'
+import { IndexerRetryError, withRetrial, isProviderError } from '../utils.js'
 import { OceanNodeConfig } from '../../../@types/OceanNode.js'
 import { Database } from '../../../components/database/index.js'
+import { orderConditions } from '../../database/itemQuery.js'
 
 /**
  * Byte cap for the DDO response body `decryptDDO` reads.
@@ -94,6 +95,32 @@ export abstract class BaseEventProcessor {
 
   async getDatabase(): Promise<Database> {
     return await OceanNode.getInstance().getDatabase()
+  }
+
+  // the number of orders of a datatoken of one DDO in the order store; the DID keeps
+  // apart two chains with the same datatoken address
+  protected async orderCount(did: string, datatokenAddress: string): Promise<number> {
+    const { order } = await this.getDatabase()
+    try {
+      const { totalResults } = await order.query(
+        orderConditions({ dids: [did], datatokenAddresses: [datatokenAddress] }),
+        { offset: 0, limit: 0 }
+      )
+      return totalResults
+    } catch (error) {
+      throw new IndexerRetryError(`order count of ${did}: ${error.message}`)
+    }
+  }
+
+  // new stats take their counts from the order store; the first entry of a datatoken holds it
+  protected async setOrderCounts(ddo: VersionedDDO): Promise<void> {
+    const counted = new Set<string>()
+    for (const stat of ddo.getAssetFields().indexedMetadata?.stats ?? []) {
+      const datatoken = stat.datatokenAddress.toLowerCase()
+      if (counted.has(datatoken)) continue
+      counted.add(datatoken)
+      stat.orders = await this.orderCount(ddo.getDid(), stat.datatokenAddress)
+    }
   }
 
   protected isValidDtAddressFromServices(services: any[]): boolean {
@@ -300,7 +327,8 @@ export abstract class BaseEventProcessor {
    *
    * The signed DECRYPT_DDO message binds the verifier's peerId, so a signature minted for node A
    * cannot be replayed at node B. Over P2P the destination peerId is already known; over HTTP we
-   * must learn it from the target node's root endpoint (`GET /` → `nodeId`). If it cannot be
+   * must learn it from the target node's root endpoint (`GET /` → status `id`, legacy `nodeId`).
+   * If it cannot be
    * obtained we return null and the caller MUST NOT send a (now cross-node-replayable) HTTP
    * decrypt — it fails the HTTP attempt instead.
    *
@@ -389,8 +417,12 @@ export abstract class BaseEventProcessor {
         const text = await this.readCappedText(res, MAX_NODEID_RESPONSE_BYTES)
         if (text !== null) {
           const body = JSON.parse(text)
-          if (body && typeof body.nodeId === 'string' && body.nodeId.length > 0) {
-            peerId = body.nodeId
+          // The root `GET /` endpoint now returns the full node status object, whose peerId
+          // field is `id`. Fall back to the legacy `nodeId` field so a target node still on the
+          // pre-unification root endpoint keeps resolving.
+          const resolvedPeerId = body?.id ?? body?.nodeId
+          if (typeof resolvedPeerId === 'string' && resolvedPeerId.length > 0) {
+            peerId = resolvedPeerId
           }
         }
       }

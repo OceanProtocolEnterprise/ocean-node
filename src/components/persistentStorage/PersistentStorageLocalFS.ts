@@ -19,14 +19,15 @@ import {
   PersistentStorageFileInfo
 } from './PersistentStorageFactory.js'
 import { OceanNode } from '../../OceanNode.js'
+import type { BucketRegistry } from '../database/BucketRegistry.js'
 import { CORE_LOGGER } from '../../utils/logging/common.js'
 
 export class PersistentStorageLocalFS extends PersistentStorageFactory {
   /* eslint-disable security/detect-non-literal-fs-filename -- localfs backend operates on filesystem paths */
   private baseFolder: string
 
-  constructor(node: OceanNode) {
-    super(node)
+  constructor(node: OceanNode, buckets: BucketRegistry) {
+    super(node, buckets)
     const options = node.getConfig().persistentStorage
       .options as PersistentStorageLocalFSOptions
 
@@ -286,7 +287,8 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
   async getReadableStream(
     bucketId: string,
     fileName: string,
-    consumerAddress?: string
+    consumerAddress?: string,
+    offset: number = 0
   ): Promise<NodeJS.ReadableStream> {
     await this.ensureBucketExists(bucketId)
     if (!consumerAddress) {
@@ -298,7 +300,8 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     await this.ensureFileExists(bucketId, fileName)
 
     const targetPath = path.join(this.bucketPath(bucketId), fileName)
-    return fs.createReadStream(targetPath)
+    // Only pass `start` for a real partial read; a 0 start is the default full stream.
+    return fs.createReadStream(targetPath, offset > 0 ? { start: offset } : undefined)
   }
 }
 /* eslint-enable security/detect-non-literal-fs-filename */

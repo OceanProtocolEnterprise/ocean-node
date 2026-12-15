@@ -9,7 +9,8 @@ import {
   getFilesObjectFromConfidentialEVM,
   isConfidentialChainDDO,
   isDataTokenTemplate4,
-  isERC20Template4Active
+  isERC20Template4Active,
+  validateFilesStructure
 } from '../../../utils/asset.js'
 import { Storage } from '../../storage/index.js'
 import { isPolicyServerConfigured } from '../../../utils/index.js'
@@ -27,7 +28,7 @@ import {
 import { sanitizeServiceFiles } from '../../../utils/util.js'
 import { OrdableAssetResponse } from '../../../@types/Asset.js'
 import { PolicyServer } from '../../policyServer/index.js'
-import { Asset, Credentials, DDO, DDOManager, Service } from '@oceanprotocol/ddo-js'
+import { Asset, Credentials, DDOManager, Service } from '@oceanprotocol/ddo-js'
 export const FILE_ENCRYPTION_ALGORITHM = 'aes-256-cbc'
 
 export function isOrderingAllowedForAsset(asset: Asset): OrdableAssetResponse {
@@ -162,21 +163,6 @@ export async function handleDownloadUrlCommand(
       status: { httpStatus: 501, error: 'Unknown error: ' + err.message }
     }
   }
-}
-
-export function validateFilesStructure(
-  ddo: DDO,
-  service: Service,
-  decriptedFileObject: any
-): boolean {
-  if (
-    decriptedFileObject.nftAddress?.toLowerCase() !== ddo.nftAddress?.toLowerCase() ||
-    decriptedFileObject.datatokenAddress?.toLowerCase() !==
-      service.datatokenAddress?.toLowerCase()
-  ) {
-    return false
-  }
-  return true
 }
 
 export class DownloadHandler extends CommandHandler {
@@ -398,7 +384,7 @@ export class DownloadHandler extends CommandHandler {
           }
         }
       }
-      const environments = await c2dEngines.fetchEnvironments(ddo.chainId)
+      const environments = await c2dEngines.fetchEnvironments(ddoChainId)
       for (const env of environments)
         computeAddrs.push(env.consumerAddress?.toLowerCase())
 
@@ -437,7 +423,7 @@ export class DownloadHandler extends CommandHandler {
       task.transferTxId,
       task.consumerAddress,
       provider,
-      ddo.nftAddress,
+      nftAddress,
       service.datatokenAddress,
       serviceIndex,
       service.timeout,
@@ -464,13 +450,13 @@ export class DownloadHandler extends CommandHandler {
       let decriptedFileObject: any = null
       let decryptedFileData: any = null
       // check if confidential EVM
-      const confidentialEVM = isConfidentialChainDDO(BigInt(ddo.chainId), service)
+      const confidentialEVM = isConfidentialChainDDO(BigInt(ddoChainId), service)
       // check that files is missing and template 4 is active on the chain
       if (confidentialEVM) {
         const signer = await blockchain.getSigner()
         const isTemplate4 = await isDataTokenTemplate4(service.datatokenAddress, signer)
 
-        if (!isTemplate4 || !(await isERC20Template4Active(ddo.chainId, signer))) {
+        if (!isTemplate4 || !(await isERC20Template4Active(ddoChainId, signer))) {
           const errorMsg =
             'Cannot decrypt DDO files, Template 4 is not active for confidential EVM!'
           CORE_LOGGER.debug(errorMsg)

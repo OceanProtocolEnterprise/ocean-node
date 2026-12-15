@@ -93,6 +93,7 @@ export interface ServiceTemplate {
   dockerfile?: string // inline Dockerfile content — triggers build; mutually exclusive with tag/checksum
   additionalDockerFiles?: Record<string, string> // filename → content; only valid with dockerfile
   exposedPorts: number[]
+  secureTls?: number[] // HTTP ports clients should request over HTTPS; a subset of exposedPorts
   envVars?: Record<string, string> // fixed env vars — operator-set, never returned to callers
   userConfigurableEnvVars?: UserConfigurableEnvVar[]
   command?: string[] // Docker CMD override; ${KEY} expanded from userData
@@ -133,9 +134,24 @@ export const DEFAULT_SERVICE_MIN_DURATION_SECONDS = 0
 // the daemon busy. Always capped by the job/service maxDuration so it can never exceed it.
 export const DEFAULT_BUILD_TIMEOUT_SECONDS = 300 // 5 min
 
+// Max number of ports a single SERVICE_START / SERVICE_RESTART may declare (via `ports` or the
+// legacy `exposedPorts`). Bounds the host-port range a single request can consume and the size
+// of the validation work. Advertised to clients as `maxPortsPerService` on each environment's
+// serviceOnDemand block. Single source of truth for the request validators and that field.
+export const MAX_SERVICE_PORTS = 64
+
+// Default host-port range used when a daemon's `serviceOnDemand` block omits `hostPortRange`.
+// MUST be the single source of truth: the range the start/restart handlers reserve a pinned
+// port within, the range they auto-allocate from, AND the range advertised by
+// getComputeEnvironments must all agree — otherwise the discovery block would advertise a range
+// the handler does not actually enforce. `[30000, 32767]` is the IANA ephemeral/dynamic range
+// and is clear of the ports the node itself binds (HTTP 8000, P2P 9000-9005, DB 5432/9200).
+export const DEFAULT_SERVICE_HOST_PORT_RANGE: [number, number] = [30000, 32767]
+
 export interface ServiceOnDemandConfig {
   enabled: boolean
   nodeHost: string // host (or IP) clients use to reach forwarded service ports; e.g. 'localhost'
+  letsEncryptAcmePath?: string // host path of an acme.json (Traefik format) with a cert for nodeHost
   hostPortRange?: [number, number] // e.g. [30000, 32767]; specific to this daemon's host
   minDurationSeconds?: number // default: DEFAULT_SERVICE_MIN_DURATION_SECONDS (no daemon floor)
   maxDurationSeconds?: number // default: DEFAULT_SERVICE_MAX_DURATION_SECONDS (24 h)
@@ -150,6 +166,7 @@ export type ServiceReadinessState =
   | 'waiting' // not answering as expected yet — the normal warm-up window
   | 'ready' // answered the engine's readiness request
   | 'failing' // it WAS ready and stopped answering
+  | 'unknown' // answered only with an auth challenge, which says nothing about the workload behind it
 
 export interface ServiceReadiness {
   state: ServiceReadinessState
@@ -201,10 +218,27 @@ export interface ServiceOutputArchive {
   containerId: string // container it was taken from — a retried teardown must not archive it twice
 }
 
+// Docker deletes a container's logs together with the container, so each service container's
+// stdout/stderr is saved before it is removed. That keeps the logs readable through
+// SERVICE_GET_STREAMABLE_LOGS after a stop or expiry, until expiresAt + storageExpiry.
+export interface ServiceLogArchive {
+  index: number
+  filename: string // e.g. logs-0.log, under <storage>/services/<serviceId>/
+  filesize: number // bytes
+  createdAt: number // Unix ms timestamp
+  containerId: string // container it was taken from — a retried teardown must not save it twice
+  // Recorded so the owner can tell a trimmed log from a complete one. A lower bound for a log
+  // longer than SERVICE_LOGS_TAIL_ENTRIES entries, since Docker sends no more than that.
+  droppedBytes?: number
+  // The read timed out before the log ended, so the newest output may be missing.
+  cutShort?: boolean
+}
+
 export interface ServiceEndpoint {
   containerPort: number
   hostPort: number
-  url: string // e.g. "http://<nodeHost>:31042"
+  url: string // e.g. "http://<nodeHost>:31042"; "https://…" when `tls`
+  tls?: boolean
 }
 
 /* eslint-disable no-unused-vars */
@@ -293,7 +327,12 @@ export interface ServiceJob {
   expiresAt: number // Unix ms timestamp
   duration: number // requested seconds
   exposedPorts: number[]
+  // Pinned host ports the caller requested, keyed by containerPort (string). Only the entries
+  // the caller pinned appear here; auto-allocated ports are absent. Absent/undefined ⇒ fully
+  // auto (pre-feature shape). Drives host-port reservation at start/restart.
+  requestedHostPorts?: Record<string, number>
   endpoints: ServiceEndpoint[]
+  secureTls?: number[] // container ports served over HTTPS
   userData?: string // ECIES(node key) string sent by the client; stored as-is, decrypted only at start/restart; never returned
   // Arbitrary, node-opaque user labels (≤1 KB when JSON-stringified). Set at SERVICE_START,
   // optionally replaced at SERVICE_RESTART. Returned only to the owner via toPublicServiceJob
@@ -304,6 +343,9 @@ export interface ServiceJob {
   outputBucketId?: string // persistent-storage bucket bind-mounted at /data/outputs
   // Archives of /data/outputs, only for services without an outputBucketId.
   outputArchives?: ServiceOutputArchive[]
+  // Kept for services with an outputBucketId too: the bucket holds only /data/outputs. Only the
+  // newest SERVICE_LOGS_MAX_FILES, so restarts can't pile them up.
+  logArchives?: ServiceLogArchive[]
   // Internal, only while a restart is in flight: the stopped old container, kept until its
   // /data/outputs has been carried over into the new one (orphan recovery archives and
   // removes it if the node dies before that). Never returned to clients.

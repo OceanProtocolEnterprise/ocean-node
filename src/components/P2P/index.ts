@@ -38,7 +38,7 @@ import {
   removePublicAddressesMapper
 } from '@libp2p/kad-dht'
 
-import { EVENTS, cidFromRawString } from '../../utils/index.js'
+import { EVENTS, INDEXER_CRAWLING_EVENTS, cidFromRawString } from '../../utils/index.js'
 import { Transform, Readable } from 'stream'
 import { Database } from '../database'
 import {
@@ -50,7 +50,11 @@ import {
 import { KeyManager } from '../KeyManager/index.js'
 import ipaddr from 'ipaddr.js'
 import { LOG_LEVELS_STR } from '../../utils/logging/Logger.js'
-import { INDEXER_DDO_EVENT_EMITTER } from '../Indexer/index.js'
+import {
+  INDEXER_DDO_EVENT_EMITTER,
+  INDEXER_CRAWLING_EVENT_EMITTER
+} from '../Indexer/index.js'
+import { indexingCapabilityContent } from './indexingCapability.js'
 import { P2P_LOGGER } from '../../utils/logging/common.js'
 import { CoreHandlersRegistry } from '../core/handler/coreHandlersRegistry.js'
 import { Multiaddr, multiaddr } from '@multiformats/multiaddr'
@@ -305,6 +309,43 @@ export class OceanP2P extends EventEmitter {
         logProvideFailure(P2P_LOGGER, err, `Failed to advertise ${did}`)
       })
     })
+    // Advertise the indexing capability for a chain the first time it actually starts crawling
+    // (once per chain-indexer start; a restart re-emits and re-advertises), so the DHT
+    // announcement implies the node reached live data for that chain, not merely that the chain is
+    // configured in RPCS. The re-advertise is handled by the p2pAnnounceIndexing cron; this is the
+    // immediate announce on first crawl.
+    INDEXER_CRAWLING_EVENT_EMITTER.addListener(
+      INDEXER_CRAWLING_EVENTS.CRAWLING_STARTED,
+      (event) => {
+        const { chainId } = event ?? {}
+        let content: string
+        try {
+          content = indexingCapabilityContent({ chainId })
+        } catch (err) {
+          // A malformed chainId is a programming error in the emitter, not a network failure;
+          // log and skip rather than letting it reach the fire-and-forget rejection path below.
+          P2P_LOGGER.error(
+            `Not advertising indexing capability: ${err instanceof Error ? err.message : String(err)}`
+          )
+          return
+        }
+        P2P_LOGGER.debug(
+          `Advertising indexing capability for chain ${chainId} (${INDEXER_CRAWLING_EVENTS.CRAWLING_STARTED})`
+        )
+        // Fire-and-forget: the rejection must be handled right here, because an unhandled
+        // rejection is fatal to the process (the node installs an `unhandledRejection` handler
+        // that exits). Routed through `provideLimit` — unlike the single-DID advertise above,
+        // which bypasses the limiter to avoid batch-queueing a fresh publication — because this
+        // is a bounded handful of capability provides, the same as the C2D announce path.
+        provideLimit(() => this.advertiseString(content)).catch((err) => {
+          logProvideFailure(
+            P2P_LOGGER,
+            err,
+            `Failed to advertise indexing capability for chain ${chainId}`
+          )
+        })
+      }
+    )
   }
 
   handlePeerConnect(details: any) {
@@ -1471,7 +1512,12 @@ export class OceanP2P extends EventEmitter {
     message: string,
     multiAddrs?: string[],
     requestBody?: P2PRequestBodyStream,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    // Opt-in: forward the body of a 206 (partial content) response instead of aborting it.
+    // Only a caller that will actually consume the returned stream (the /directCommand relay)
+    // may set this; every other caller leaves it false so an unexpected 206 from a remote peer
+    // is finished here, preserving the "non-200 ⇒ no stream handed back" contract below.
+    acceptPartialContent: boolean = false
   ): Promise<{ status: any; stream?: AsyncIterable<any> }> {
     // The concurrency guard wraps the whole exchange, and the setup deadline is created inside
     // it. That ordering is the point: a send that queues here has not started its clock, so a
@@ -1803,7 +1849,15 @@ export class OceanP2P extends EventEmitter {
             // closing our write side alone would leave the peer's bytes sitting in a buffer
             // nobody drains until the muxer resets the stream anyway. This just does it now,
             // deliberately, with an error the logs can attribute.
-            if (response.status?.httpStatus !== 200) {
+            // 200 always forwards its body. 206 (partial content, e.g. a resumed compute-result
+            // or bucket-file download) carries a body too, but only a caller that opted in via
+            // `acceptPartialContent` — and will therefore consume the stream — receives it; for
+            // everyone else an (unexpected) 206 is finished here like any other non-200, so a
+            // remote peer can't leak a stream into a caller that never reads it.
+            const forwardable =
+              response.status?.httpStatus === 200 ||
+              (response.status?.httpStatus === 206 && acceptPartialContent)
+            if (!forwardable) {
               try {
                 stream.abort(
                   new Error(

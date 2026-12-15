@@ -6,7 +6,6 @@ import { BlockchainRegistry } from '../../components/BlockchainRegistry/index.js
 import { OceanProvider } from '../../components/Provider/index.js'
 import { Database } from '../../components/database/index.js'
 import { ENVIRONMENT_VARIABLES, getConfiguration } from '../../utils/index.js'
-import { OceanNodeConfig } from '../../@types/OceanNode.js'
 
 import { expect } from 'chai'
 import {
@@ -19,17 +18,22 @@ import {
 
 let envOverrides: OverrideEnvConfig[]
 
-// The setup runs in before(): an async describe() body runs while mocha is still loading the
-// other files, so its env overrides and the OceanNode singleton raced other suites, and its
-// it()/after() calls, registered after an await, landed on the root suite.
+// NOTE: this describe callback is intentionally synchronous. A previous version used an
+// `async () => { ... await ... }` describe body, which mocha does NOT await: the `it`/`after`
+// registrations ran on a later microtask and the suite's `after` hook ended up executing
+// interleaved with the global root `afterAll` (test/utils/hooks.ts). By then the global hook
+// had already torn the environment down (CONFIG_PATH/PRIVATE_KEY cleared), so the `after`
+// hook's tearDownEnvironment -> getConfiguration(true) reload threw
+// "Config path must be absolute. Got: undefined". All async setup now lives in before().
 describe('Status command tests', () => {
-  let config: OceanNodeConfig
-  let db: Database
+  let config: Awaited<ReturnType<typeof getConfiguration>>
+  let db: Awaited<ReturnType<typeof Database.init>>
   let oceanIndexer: OceanIndexer
   let oceanProvider: OceanProvider
   let oceanNode: OceanNode
 
   before(async () => {
+    // need to do it first
     envOverrides = buildEnvOverrideConfig(
       [
         ENVIRONMENT_VARIABLES.PRIVATE_KEY,
@@ -47,6 +51,7 @@ describe('Status command tests', () => {
       ]
     )
     envOverrides = await setupEnvironment(TEST_ENV_CONFIG_FILE, envOverrides)
+    // because of this
     config = await getConfiguration(true)
     db = await Database.init(config.dbConfig)
     const keyManager = new KeyManager(config)
@@ -54,7 +59,10 @@ describe('Status command tests', () => {
     const oceanP2P = new OceanP2P(config, keyManager, db)
     oceanIndexer = new OceanIndexer(db, config, blockchainRegistry)
     oceanProvider = new OceanProvider(db)
-    // a fresh instance: other suites have already created the singleton by now
+    // Force a fresh instance (newInstance=true): OceanNode is a singleton and, now that this
+    // setup runs in before() rather than at collection time, an earlier suite may already have
+    // created the instance without a P2P node. Without this, getInstance() would return that
+    // cached node and getP2PNode() would be null.
     oceanNode = OceanNode.getInstance(
       config,
       db,
@@ -70,7 +78,7 @@ describe('Status command tests', () => {
   after(async () => {
     // Restore original local setup / env variables after test
     await tearDownEnvironment(envOverrides)
-    await oceanIndexer?.stopAllChainIndexers()
+    await oceanIndexer.stopAllChainIndexers()
   })
 
   it('Ocean Node instance', () => {
