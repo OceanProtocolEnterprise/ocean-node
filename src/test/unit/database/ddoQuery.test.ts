@@ -17,6 +17,7 @@ import { PROTOCOL_COMMANDS } from '../../../utils/constants.js'
 import { streamToObject } from '../../../utils/util.js'
 import { runItemQuery } from '../../../components/core/handler/itemQueryHandler.js'
 import { parseItemQuery } from '../../../components/database/itemQuery.js'
+import { ddoSchemaName } from '../../../components/database/ddoSchemas.js'
 import { SqlDdoDatabase } from '../../../components/database/sql/SqlDdo.js'
 import { SqlDocuments } from '../../../components/database/sql/SqlDocuments.js'
 import type { SqlClient } from '../../../components/database/sql/SqlClient.js'
@@ -79,7 +80,7 @@ const v5 = (
 })
 
 const A = v5(
-  'did:op:query-a',
+  'did:ope:query-a',
   {
     nftAddress: address('e1'),
     dataspace: 'ds-1',
@@ -98,7 +99,7 @@ const A = v5(
         datatokenAddress: address('d2'),
         serviceEndpoint: NODE1,
         compute: {
-          publisherTrustedAlgorithms: [{ did: 'did:op:query-b', serviceId: 'algo-svc' }],
+          publisherTrustedAlgorithms: [{ did: 'did:ope:query-b', serviceId: 'algo-svc' }],
           publisherTrustedAlgorithmPublishers: [OWNER_B]
         }
       }
@@ -116,7 +117,7 @@ const A = v5(
   }
 )
 const B = v5(
-  'did:op:query-b',
+  'did:ope:query-b',
   {
     nftAddress: address('e2'),
     dataspace: 'ds-1',
@@ -143,7 +144,7 @@ const B = v5(
   }
 )
 const C = v5(
-  'did:op:query-c',
+  'did:ope:query-c',
   {
     nftAddress: address('e3'),
     dataspace: 'ds-2',
@@ -183,7 +184,7 @@ C.indexedMetadata.stats[0].prices.push(
   ...Array.from({ length: 100 }, (_, i) => ({ type: 'fixedrate', price: `${300 + i}` }))
 )
 const D = v5(
-  'did:op:query-d',
+  'did:ope:query-d',
   {
     nftAddress: address('e4'),
     dataspace: 'ds-1',
@@ -238,7 +239,7 @@ const E = {
   })
 }
 // not indexed yet: no indexedMetadata
-const F = v5('did:op:query-f', {
+const F = v5('did:ope:query-f', {
   nftAddress: address('e6'),
   dataspace: 'ds-1',
   metadata: {
@@ -409,6 +410,18 @@ const CASES: Case[] = [
   {
     name: 'asset state filter with unlisted included',
     body: { filter: onChain({ nftStates: [5], includeUnlisted: true }) },
+    ids: [D.id]
+  },
+  {
+    name: 'own profile: an unlisted asset on the indexed nodes',
+    body: {
+      filter: onChain({
+        owners: [OWNER_B],
+        includeUnlisted: true,
+        serviceEndpoints: [NODE1],
+        serviceTypes: ['access']
+      })
+    },
     ids: [D.id]
   },
   {
@@ -689,10 +702,10 @@ describeOnElasticsearch(
       store = await ElasticsearchDdoDatabase.create(config)
       client = await createElasticsearchClientWithRetry(config)
       await store.deleteAllAssetsFromChain(CHAIN)
-      // stored as they are, in the index of their version
+      // stored as they are, in the index that the node picks for them
       for (const doc of DOCUMENTS) {
         await client.index({
-          index: doc.version === '5.0.0' ? 'op_ddo_v5.0.0' : 'op_ddo_v4.1.0',
+          index: ddoSchemaName(doc),
           id: doc.id,
           document: doc,
           refresh: 'wait_for'
