@@ -17,9 +17,7 @@ const SHORT_RECORD_STATES: number[] = [MetadataStates.DEPRECATED, MetadataStates
 
 // the group of a DDO; undefined for a DDO with no version
 export function ddoSchemaName(ddo: Record<string, any>): string | undefined {
-  const ddoData = DDOManager.getDDOClass(ddo).getDDOData()
-  const state =
-    'indexedMetadata' in ddoData ? ddoData?.indexedMetadata?.nft?.state : undefined
+  const state = DDOManager.getDDOClass(ddo).getDDOData().indexedMetadata?.nft?.state
   if (ddo.version === SHORT_RECORD_VERSION || SHORT_RECORD_STATES.includes(state)) {
     return DDO_SHORT_SCHEMA
   }

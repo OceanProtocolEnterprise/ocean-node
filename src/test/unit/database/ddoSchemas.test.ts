@@ -55,14 +55,16 @@ describe('ddoSchemaName', () => {
   }
 
   for (const state of [MetadataStates.DEPRECATED, MetadataStates.REVOKED]) {
-    it(`puts the short record of state ${state} in the short index`, () => {
+    it(`puts a full DDO in state ${state} in the short index`, () => {
+      expect(ddoSchemaName(v5(state))).to.equal(DDO_SHORT_SCHEMA)
+    })
+  }
+
+  for (const state of Object.values(MetadataStates)) {
+    it(`puts a short record in state ${state} in the short index`, () => {
       expect(ddoSchemaName(buildShortDdoRecord(v5(0), CHAIN_ID, state))).to.equal(
         DDO_SHORT_SCHEMA
       )
-    })
-
-    it(`puts a full DDO in state ${state} in the short index`, () => {
-      expect(ddoSchemaName(v5(state))).to.equal(DDO_SHORT_SCHEMA)
     })
   }
 
